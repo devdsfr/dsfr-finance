@@ -9,6 +9,7 @@ import { PlanService } from '../../core/services/plan.service';
 import { MoneyMaskDirective } from '../../shared/directives/money-mask.directive';
 import { ConfirmModalComponent } from '../../shared/components/confirm-modal/confirm-modal.component';
 import { FinanceAgentPanelComponent } from '../../shared/components/finance-agent-panel.component';
+import { buildFocusPlan, suggestedExtra } from './debt-plan';
 
 interface Debt {
   id: string; name: string; type: string; system: string;
@@ -164,9 +165,150 @@ function months2text(n: number): string {
       <!-- ── Main ─────────────────────────────────────────────────────── -->
       <main class="ds-main">
 
-        <!-- O agente recebe focus="debt": o backend anexa as dívidas em
-             detalhe e as ordens de quitação já calculadas em Go. -->
         @if (debts().length > 0) {
+          <div class="tabs" role="tablist">
+            <button role="tab" class="tab" [class.tab--active]="tab() === 'overview'"
+                    [attr.aria-selected]="tab() === 'overview'" (click)="tab.set('overview')">
+              🎯 Visão Geral
+            </button>
+            <button role="tab" class="tab" [class.tab--active]="tab() === 'detail'"
+                    [attr.aria-selected]="tab() === 'detail'" (click)="openDetail()">
+              📄 {{ selected()?.name ?? 'Detalhe da dívida' }}
+            </button>
+          </div>
+        }
+
+        <!-- ── Visão Geral: qual dívida atacar e quanto isso economiza ── -->
+        @if (debts().length > 0 && tab() === 'overview') {
+          @if (focusPlan(); as fp) {
+
+            @for (issue of fp.issues; track issue.debt.id) {
+              <div class="ov-issue">
+                <span class="ov-issue__icon">⚠️</span>
+                <div>
+                  <strong>{{ issue.debt.name }} ficou fora da conta</strong>
+                  <p>
+                    A parcela de {{ issue.debt.monthly_payment | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}
+                    não cobre nem os juros do mês ({{ issue.monthlyInterest | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}).
+                    @if (issue.looksLikeTotalToPay) {
+                      O saldo cadastrado ({{ issue.debt.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }})
+                      é igual a parcela × parcelas restantes: parece o <strong>total a pagar</strong> do contrato,
+                      que já inclui os juros futuros. Troque pelo saldo devedor que aparece no app do banco.
+                    } @else {
+                      Confira o saldo, a taxa e a parcela cadastrados.
+                    }
+                    @if (fp.focus && issue.debt.monthly_rate > fp.focus.monthly_rate) {
+                      Com a taxa de {{ (issue.debt.monthly_rate * 100) | number:'1.2-2' }}% a.m., ela pode virar a prioridade depois de corrigida.
+                    }
+                  </p>
+                </div>
+                <button class="btn btn--outline btn--sm" (click)="editById(issue.debt.id)">Corrigir</button>
+              </div>
+            }
+
+            @if (fp.focus; as f) {
+              <div class="ov-hero">
+                <span class="ov-hero__kicker">🎯 Foque em quitar esta dívida</span>
+                <h1 class="ov-hero__name">{{ f.name }}</h1>
+                <p class="ov-hero__why">
+                  É a dívida com os juros mais altos:
+                  <strong>{{ (f.monthly_rate * 100) | number:'1.2-2' }}% ao mês</strong>
+                  ({{ (annualRateOf(f.monthly_rate) * 100) | number:'1.0-1' }}% ao ano).
+                  Só neste mês, ela cobra
+                  <strong>{{ fp.focusMonthlyInterest | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</strong> de juros.
+                </p>
+
+                <div class="ov-extra">
+                  <label for="ov-extra">Quanto você consegue pagar a mais por mês?</label>
+                  <input id="ov-extra" type="text" inputmode="decimal" appMoneyMask class="input input--md"
+                         [ngModel]="extraPayment()" (ngModelChange)="setExtra($event)" name="extra" />
+                </div>
+
+                @if (extraPayment() > 0) {
+                  <div class="ov-stats">
+                    <div class="ov-stat ov-stat--main">
+                      <span class="ov-stat__l">Seguindo o plano, você economiza</span>
+                      <span class="ov-stat__v">{{ fp.interestSaved | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                      <span class="ov-stat__s">em juros</span>
+                    </div>
+                    <div class="ov-stat">
+                      <span class="ov-stat__l">{{ f.name }} quitada em</span>
+                      <span class="ov-stat__v">{{ dueLabel(fp.focusPlanMonths) }}</span>
+                      <span class="ov-stat__s">em vez de {{ dueLabel(fp.focusBaselineMonths) }}
+                        ({{ months2text(fp.focusBaselineMonths - fp.focusPlanMonths) }} antes)</span>
+                    </div>
+                    <div class="ov-stat">
+                      <span class="ov-stat__l">Sem nenhuma dívida em</span>
+                      <span class="ov-stat__v">{{ dueLabel(fp.planMonths) }}</span>
+                      <span class="ov-stat__s">em vez de {{ dueLabel(fp.baselineMonths) }}</span>
+                    </div>
+                  </div>
+                  <p class="ov-how">
+                    <strong>Como fazer:</strong> mantenha as parcelas de todas as dívidas e coloque
+                    {{ extraPayment() | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} a mais por mês em
+                    <strong>{{ f.name }}</strong>, pedindo ao banco amortização com redução de prazo.
+                    Quando ela acabar, leve a parcela dela e o valor extra para a próxima da lista.
+                  </p>
+                } @else {
+                  <p class="ov-how">Informe um valor extra por mês para ver quanto você economiza.</p>
+                }
+
+                @if (fp.next; as n) {
+                  <p class="ov-compare">
+                    Por que ela primeiro? Cada R$ 1.000 de saldo em {{ f.name }} custa
+                    {{ 1000 * f.monthly_rate | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} de juros por mês;
+                    em {{ n.name }}, a próxima da lista, custa
+                    {{ 1000 * n.monthly_rate | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}.
+                  </p>
+                }
+              </div>
+
+              <div class="panel">
+                <div class="atable-head">
+                  <h3>📋 Ordem de quitação</h3>
+                  <span class="atable-sum">
+                    {{ totals().balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} em dívidas ·
+                    {{ totals().interest | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} de juros por mês
+                  </span>
+                </div>
+                <div class="atable-scroll atable-scroll--auto">
+                  <table class="atable ov-order">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>Dívida</th>
+                        <th>Taxa</th>
+                        <th>Saldo</th>
+                        <th>Juros/mês</th>
+                        <th>Parcela</th>
+                        <th>Quitação no plano</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      @for (d of fp.order; track d.id; let i = $index) {
+                        <tr [class.ov-order__focus]="i === 0" (click)="selectById(d.id)" title="Ver detalhe">
+                          <td>{{ i + 1 }}</td>
+                          <td class="due">{{ d.name }} @if (i === 0) { <span class="ov-pill">foco</span> }</td>
+                          <td class="red">{{ (d.monthly_rate * 100) | number:'1.2-2' }}%</td>
+                          <td>{{ d.remaining_balance | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</td>
+                          <td class="red">{{ d.remaining_balance * d.monthly_rate | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</td>
+                          <td>{{ d.monthly_payment | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</td>
+                          <td class="green">{{ dueLabel(fp.planPaidOffAt[d.id]) }}</td>
+                        </tr>
+                      }
+                    </tbody>
+                  </table>
+                </div>
+                <small>Método avalanche: o dinheiro extra vai sempre para a dívida de juros mais altos, a ordem que
+                  menos paga juros no total. Projeção sem reajustes; confirme os valores com o banco antes de amortizar.</small>
+              </div>
+            } @else if (fp.issues.length) {
+              <p class="sim-hint">Corrija as dívidas acima para ver qual delas atacar primeiro.</p>
+            }
+          }
+
+          <!-- O agente recebe focus="debt": o backend anexa as dívidas em
+               detalhe e as ordens de quitação já calculadas em Go. -->
           <app-finance-agent-panel
             title="Pergunte sobre suas dívidas"
             subtitle="Ele vê saldo, juros e parcela de cada dívida sua."
@@ -178,7 +320,7 @@ function months2text(n: number): string {
             disclaimer="Analiso ordem de quitação e custo de juros. Não recomendo investimentos específicos." />
         }
 
-        @if (!selected()) {
+        @if (!loading() && debts().length === 0) {
           <div class="welcome">
             <div class="welcome__icon">📊</div>
             <h2>Estratégia de Quitação de Dívidas</h2>
@@ -187,7 +329,7 @@ function months2text(n: number): string {
           </div>
         }
 
-        @if (selected(); as d) {
+        @if (tab() === 'detail' && selected(); as d) {
           <div class="detail">
 
             <!-- Header -->
@@ -488,6 +630,47 @@ function months2text(n: number): string {
     .empty-sidebar { color: #9ca3af; font-size: .82rem; text-align: center; padding: 2rem .5rem; }
     .empty-sidebar p { margin: .25rem 0; }
 
+    /* Tabs */
+    .tabs { display: flex; gap: .25rem; border-bottom: 1px solid #e5e7eb; margin-bottom: 1.25rem; }
+    .tab { background: none; border: none; border-bottom: 2px solid transparent; padding: .6rem 1rem; margin-bottom: -1px;
+           font-size: .875rem; font-weight: 600; color: #6b7280; cursor: pointer; max-width: 280px;
+           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tab:hover { color: #111; }
+    .tab--active { color: #2e7736; border-bottom-color: #2e7736; }
+
+    /* Visão Geral */
+    .ov-hero { background: #fff; border-radius: .75rem; box-shadow: 0 1px 3px rgba(0,0,0,.07);
+               border-left: 5px solid #dc2626; padding: 1.5rem 1.75rem; margin-bottom: 1.25rem; }
+    .ov-hero__kicker { font-size: .75rem; font-weight: 700; color: #dc2626; text-transform: uppercase; letter-spacing: .05em; }
+    .ov-hero__name { font-size: 1.6rem; font-weight: 800; color: #111; margin: .25rem 0 .5rem; }
+    .ov-hero__why { font-size: .95rem; color: #374151; line-height: 1.55; margin: 0 0 1.1rem; }
+    .ov-hero__why strong { color: #dc2626; }
+    .ov-extra { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
+    .ov-extra label { font-size: .85rem; font-weight: 600; color: #374151; }
+    .input--md { max-width: 180px; }
+    .ov-stats { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: .875rem; margin-bottom: 1rem; }
+    .ov-stat { display: flex; flex-direction: column; gap: .15rem; padding: .9rem 1rem; border-radius: .5rem; background: #f9fafb; }
+    .ov-stat--main { background: #f0fdf4; border: 1px solid #bbf7d0; }
+    .ov-stat__l { font-size: .7rem; color: #6b7280; text-transform: uppercase; letter-spacing: .04em; }
+    .ov-stat__v { font-size: 1.35rem; font-weight: 800; color: #111; }
+    .ov-stat--main .ov-stat__v { color: #16a34a; font-size: 1.6rem; }
+    .ov-stat__s { font-size: .75rem; color: #6b7280; }
+    .ov-how { font-size: .85rem; color: #374151; line-height: 1.55; margin: 0 0 .5rem; }
+    .ov-compare { font-size: .8rem; color: #6b7280; margin: .5rem 0 0; }
+    .ov-issue { display: flex; gap: .875rem; align-items: flex-start; background: #fffbeb; border: 1px solid #fde68a;
+                border-radius: .5rem; padding: .875rem 1rem; margin-bottom: 1rem; }
+    .ov-issue__icon { font-size: 1.3rem; }
+    .ov-issue > div { flex: 1; }
+    .ov-issue strong { display: block; font-size: .9rem; color: #111; margin-bottom: .2rem; }
+    .ov-issue p { margin: 0; font-size: .82rem; color: #4b5563; line-height: 1.5; }
+    .ov-issue p strong { display: inline; }
+    .ov-order tbody tr { cursor: pointer; }
+    .ov-order tbody tr:hover td { background: #f9fafb; }
+    .ov-order__focus td { background: #fef2f2; font-weight: 600; }
+    .ov-pill { font-size: .65rem; background: #dc2626; color: #fff; padding: .1rem .45rem; border-radius: 9999px; margin-left: .35rem; vertical-align: middle; }
+    .atable-scroll--auto { max-height: none; }
+    .ov-order th:nth-child(2) { text-align: left; }
+
     /* Main */
     .ds-main { background: #f4f6f8; padding: 1.5rem; overflow-y: auto; }
     .welcome { text-align: center; max-width: 540px; margin: 4rem auto; }
@@ -599,6 +782,7 @@ function months2text(n: number): string {
       .sidebar { border-right: none; border-bottom: 1px solid #e5e7eb; max-height: 220px; }
       .sim-results { grid-template-columns: 1fr; }
       .summary-row { flex-direction: column; }
+      .ov-stats { grid-template-columns: 1fr; }
     }
     /* ══ DARK THEME ════════════════════════════════════════════════ */
     :host-context([data-theme="dark"]) .sidebar { background: #161c28 !important; border-color: #232d42 !important; }
@@ -657,6 +841,26 @@ function months2text(n: number): string {
     :host-context([data-theme="dark"]) .fg label { color: #e2e8f5 !important; }
     :host-context([data-theme="dark"]) .input { border-color: #232d42 !important; }
     :host-context([data-theme="dark"]) .mform-actions { border-top-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .tabs { border-bottom-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .tab { color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .tab--active { color: #4ade80 !important; border-bottom-color: #4ade80 !important; }
+    :host-context([data-theme="dark"]) .ov-hero { background: #161c28 !important; }
+    :host-context([data-theme="dark"]) .ov-hero__name,
+    :host-context([data-theme="dark"]) .ov-stat__v,
+    :host-context([data-theme="dark"]) .ov-issue strong { color: #e2e8f5 !important; }
+    :host-context([data-theme="dark"]) .ov-hero__why,
+    :host-context([data-theme="dark"]) .ov-how,
+    :host-context([data-theme="dark"]) .ov-extra label { color: #c5cdd9 !important; }
+    :host-context([data-theme="dark"]) .ov-compare,
+    :host-context([data-theme="dark"]) .ov-stat__l,
+    :host-context([data-theme="dark"]) .ov-stat__s,
+    :host-context([data-theme="dark"]) .ov-issue p { color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .ov-stat { background: #1e2638 !important; }
+    :host-context([data-theme="dark"]) .ov-stat--main { background: rgba(34,197,94,.10) !important; border-color: rgba(34,197,94,.3) !important; }
+    :host-context([data-theme="dark"]) .ov-stat--main .ov-stat__v { color: #4ade80 !important; }
+    :host-context([data-theme="dark"]) .ov-issue { background: rgba(245,158,11,.08) !important; border-color: rgba(245,158,11,.3) !important; }
+    :host-context([data-theme="dark"]) .ov-order__focus td { background: rgba(220,38,38,.12) !important; }
+    :host-context([data-theme="dark"]) .ov-order tbody tr:hover td { background: #1e2638 !important; }
   `]
 })
 export class DebtStrategyComponent implements OnInit {
@@ -677,6 +881,12 @@ export class DebtStrategyComponent implements OnInit {
   showForm    = signal(false);
   saving      = signal(false);
   editingDebt = signal<Debt | null>(null);
+
+  /** Aba aberta: a Visão Geral é a primeira coisa que aparece. */
+  tab           = signal<'overview' | 'detail'>('overview');
+  /** Valor extra por mês que o usuário pode colocar nas dívidas. */
+  extraPayment  = signal(0);
+  private extraTouched = false;
 
   simPayment    = 0;
   benchmarkRate = 0.84; // Selic mensal padrão %
@@ -740,6 +950,16 @@ export class DebtStrategyComponent implements OnInit {
     };
   });
 
+  focusPlan = computed(() => buildFocusPlan(this.debts(), this.extraPayment()));
+
+  totals = computed(() => {
+    const ds = this.debts().filter(d => d.remaining_balance > 0);
+    return {
+      balance:  ds.reduce((s, d) => s + d.remaining_balance, 0),
+      interest: ds.reduce((s, d) => s + d.remaining_balance * d.monthly_rate, 0),
+    };
+  });
+
   strategy = computed(() => {
     const d = this.selected(); if (!d) return [];
     const r = d.monthly_rate;
@@ -780,7 +1000,7 @@ export class DebtStrategyComponent implements OnInit {
       }
     }
 
-    if (this.currentMonths() > 120) {
+    if (this.currentMonths() > 120 && this.currentMonths() < 9999) {
       tips.push({ icon: '📅', action: 'neutral',
         title: 'Dívida de longo prazo — revise periodicamente',
         body: `Com ${months2text(this.currentMonths())} restantes, renegociar a taxa periodicamente pode economizar mais do que amortizações extras. Verifique se há portabilidade de crédito disponível.` });
@@ -806,12 +1026,40 @@ export class DebtStrategyComponent implements OnInit {
   }
 
   load() {
-    this.api.get<any>('/debts').subscribe(r => { this.debts.set(r.data ?? []); this.loading.set(false); });
+    this.api.get<any>('/debts').subscribe(r => {
+      const debts: Debt[] = r.data ?? [];
+      this.debts.set(debts);
+      // A dívida selecionada é recarregada para refletir uma edição.
+      const sel = this.selected();
+      if (sel) this.selected.set(debts.find(d => d.id === sel.id) ?? null);
+      if (!this.extraTouched) this.extraPayment.set(suggestedExtra(debts));
+      this.loading.set(false);
+    });
   }
 
   select(d: Debt) {
     this.selected.set(d);
     this.simPayment = d.monthly_payment;
+    this.tab.set('detail');
+  }
+
+  selectById(id: string) {
+    const d = this.debts().find(x => x.id === id);
+    if (d) this.select(d);
+  }
+
+  editById(id: string) {
+    const d = this.debts().find(x => x.id === id);
+    if (d) this.openForm(d);
+  }
+
+  /** Aba de detalhe sem dívida escolhida abre a que está em foco. */
+  openDetail() {
+    if (!this.selected()) {
+      const first = this.focusPlan().focus ?? this.debts()[0];
+      if (first) { this.selectById(first.id); return; }
+    }
+    this.tab.set('detail');
   }
 
   // ── Form ─────────────────────────────────────────────────────────────
@@ -900,7 +1148,18 @@ export class DebtStrategyComponent implements OnInit {
     item?.action();
   }
 
+  setExtra(v: any) {
+    this.extraTouched = true;
+    this.extraPayment.set(Math.max(0, +v || 0));
+  }
+
   // ── Helpers ──────────────────────────────────────────────────────────
+  annualRateOf(r: number) { return Math.pow(1 + r, 12) - 1; }
+  /** Mês/ano da parcela n a partir de hoje (n = 0 → este mês). */
+  dueLabel(n: number | undefined) {
+    if (!n || n >= 600) return '—';
+    return dueDateFor(n).label;
+  }
   typeLabel(t: string) { return TYPES[t] ?? t; }
   annualRate(d: Debt)  { return Math.pow(1 + d.monthly_rate, 12) - 1; }
   rateClass(d: Debt)   { return d.monthly_rate > 0.015 ? 'rate-high' : d.monthly_rate > 0.005 ? 'rate-mid' : 'rate-low'; }

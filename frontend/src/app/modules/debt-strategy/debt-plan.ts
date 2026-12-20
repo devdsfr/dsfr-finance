@@ -1,0 +1,160 @@
+/**
+ * Plano de quitação pelo método avalanche: todo dinheiro extra vai para a
+ * dívida de juros mais altos; quando ela acaba, a parcela dela passa a
+ * reforçar a próxima. É a ordem que minimiza o total de juros pagos.
+ *
+ * Funções puras, sem Angular, para poderem ser testadas isoladamente.
+ */
+
+export interface PlanDebt {
+  id: string;
+  name: string;
+  remaining_balance: number;
+  monthly_rate: number;
+  monthly_payment: number;
+  remaining_months: number;
+}
+
+export interface DebtIssue {
+  debt: PlanDebt;
+  /** Juros do mês com o saldo cadastrado. */
+  monthlyInterest: number;
+  /**
+   * O saldo cadastrado é ≈ parcela × parcelas restantes: provavelmente é o
+   * "total a pagar" do contrato (com juros futuros) e não o saldo devedor.
+   */
+  looksLikeTotalToPay: boolean;
+}
+
+export interface FocusPlan {
+  /** Dívida para onde vai o dinheiro extra agora (maior taxa entre as válidas). */
+  focus: PlanDebt | null;
+  /** Segunda da fila, para comparar o custo de cada real parado nela. */
+  next: PlanDebt | null;
+  /** Ordem de ataque: dívidas válidas da maior para a menor taxa. */
+  order: PlanDebt[];
+  /** Dívidas cuja parcela não cobre os juros: ficam fora da conta. */
+  issues: DebtIssue[];
+  /** Juros que a dívida em foco cobra neste mês. */
+  focusMonthlyInterest: number;
+  /** Total de juros até quitar tudo, pagando só as parcelas atuais. */
+  baselineInterest: number;
+  /** Total de juros seguindo o plano com o valor extra. */
+  planInterest: number;
+  /** Economia de juros do plano em relação a pagar só as parcelas. */
+  interestSaved: number;
+  /** Meses até zerar todas as dívidas válidas, sem e com o plano. */
+  baselineMonths: number;
+  planMonths: number;
+  /** Meses até quitar a dívida em foco, sem e com o plano. */
+  focusBaselineMonths: number;
+  focusPlanMonths: number;
+  /** Mês de quitação de cada dívida válida seguindo o plano, por id. */
+  planPaidOffAt: Record<string, number>;
+}
+
+const CAP_MONTHS = 600; // trava de segurança: 50 anos
+
+/** A parcela cobre os juros do mês? Sem isso a dívida nunca diminui. */
+export function amortizes(d: PlanDebt): boolean {
+  return d.monthly_payment > d.remaining_balance * d.monthly_rate + 0.01;
+}
+
+export function looksLikeTotalToPay(d: PlanDebt): boolean {
+  if (!d.remaining_months || d.remaining_balance <= 0) return false;
+  const total = d.monthly_payment * d.remaining_months;
+  return Math.abs(d.remaining_balance - total) / d.remaining_balance < 0.02;
+}
+
+interface SimResult {
+  totalInterest: number;
+  months: number;
+  /** Mês em que cada dívida zerou, por id. */
+  paidOffAt: Record<string, number>;
+}
+
+/**
+ * Simula mês a mês. Com rollover=false cada dívida paga só a própria parcela
+ * (o cenário de hoje). Com rollover=true o orçamento total (parcelas + extra)
+ * é mantido, e o que sobra depois das parcelas mínimas vai para as dívidas na
+ * ordem recebida (maior taxa primeiro).
+ */
+function simulate(debts: PlanDebt[], extra: number, rollover: boolean): SimResult {
+  const bal = debts.map(d => d.remaining_balance);
+  const budget = debts.reduce((s, d) => s + d.monthly_payment, 0) + extra;
+  const paidOffAt: Record<string, number> = {};
+  let totalInterest = 0;
+  let month = 0;
+
+  while (bal.some(b => b > 0.005) && month < CAP_MONTHS) {
+    month++;
+    let spent = 0;
+    for (let i = 0; i < debts.length; i++) {
+      if (bal[i] <= 0.005) continue;
+      const interest = bal[i] * debts[i].monthly_rate;
+      totalInterest += interest;
+      bal[i] += interest;
+      const pay = Math.min(debts[i].monthly_payment, bal[i]);
+      bal[i] -= pay;
+      spent += pay;
+    }
+    if (rollover) {
+      let left = budget - spent;
+      for (let i = 0; i < debts.length && left > 0.005; i++) {
+        if (bal[i] <= 0.005) continue;
+        const pay = Math.min(left, bal[i]);
+        bal[i] -= pay;
+        left -= pay;
+      }
+    }
+    for (let i = 0; i < debts.length; i++) {
+      if (bal[i] <= 0.005 && paidOffAt[debts[i].id] === undefined) {
+        bal[i] = 0;
+        paidOffAt[debts[i].id] = month;
+      }
+    }
+  }
+  return { totalInterest, months: month, paidOffAt };
+}
+
+export function buildFocusPlan(debts: PlanDebt[], extra: number): FocusPlan {
+  const active = debts.filter(d => d.remaining_balance > 0.005);
+  const issues: DebtIssue[] = active
+    .filter(d => !amortizes(d))
+    .map(d => ({
+      debt: d,
+      monthlyInterest: d.remaining_balance * d.monthly_rate,
+      looksLikeTotalToPay: looksLikeTotalToPay(d),
+    }));
+
+  // Maior taxa primeiro; empate → menor saldo (quita antes e libera a parcela).
+  const order = active
+    .filter(amortizes)
+    .sort((a, b) => b.monthly_rate - a.monthly_rate || a.remaining_balance - b.remaining_balance);
+
+  const focus = order[0] ?? null;
+  const base = simulate(order, 0, false);
+  const plan = simulate(order, Math.max(0, extra), true);
+
+  return {
+    focus,
+    next: order[1] ?? null,
+    order,
+    issues,
+    focusMonthlyInterest: focus ? focus.remaining_balance * focus.monthly_rate : 0,
+    baselineInterest: base.totalInterest,
+    planInterest: plan.totalInterest,
+    interestSaved: Math.max(0, base.totalInterest - plan.totalInterest),
+    baselineMonths: base.months,
+    planMonths: plan.months,
+    focusBaselineMonths: focus ? base.paidOffAt[focus.id] ?? CAP_MONTHS : 0,
+    focusPlanMonths: focus ? plan.paidOffAt[focus.id] ?? CAP_MONTHS : 0,
+    planPaidOffAt: plan.paidOffAt,
+  };
+}
+
+/** Valor extra sugerido: 10% das parcelas somadas, arredondado a R$ 50 (mín. R$ 100). */
+export function suggestedExtra(debts: PlanDebt[]): number {
+  const total = debts.reduce((s, d) => s + d.monthly_payment, 0);
+  return Math.max(100, Math.round((total * 0.1) / 50) * 50);
+}
