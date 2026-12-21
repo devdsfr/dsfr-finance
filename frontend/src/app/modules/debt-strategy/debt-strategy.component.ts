@@ -15,6 +15,14 @@ interface Debt {
   id: string; name: string; type: string; system: string;
   original_amount: number; remaining_balance: number;
   monthly_rate: number; monthly_payment: number; remaining_months: number; notes: string;
+  /** Data da 1ª parcela (AAAA-MM-DD) e total de parcelas do contrato. */
+  first_due_date?: string | null; total_installments?: number;
+  /**
+   * true quando o backend calculou remaining_balance/remaining_months para
+   * hoje a partir do contrato; false quando vale o saldo digitado.
+   */
+  balance_calculated?: boolean; stored_balance?: number;
+  installments_paid?: number; next_due_date?: string;
 }
 
 interface AmorRow {
@@ -143,6 +151,11 @@ function months2text(n: number): string {
               {{ d.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}
               <span class="debt-card__rate">{{ (d.monthly_rate * 100) | number:'1.2-2' }}% a.m.</span>
             </div>
+            @if (d.balance_calculated) {
+              <div class="debt-card__paid">para quitar hoje · {{ d.installments_paid }}/{{ d.total_installments }} pagas</div>
+            } @else {
+              <div class="debt-card__paid debt-card__paid--stale">saldo digitado no cadastro</div>
+            }
             <div class="debt-card__bar">
               <div class="debt-card__bar-fill"
                    [style.width.%]="debtProgress(d)"
@@ -181,6 +194,19 @@ function months2text(n: number): string {
         <!-- ── Visão Geral: qual dívida atacar e quanto isso economiza ── -->
         @if (debts().length > 0 && tab() === 'overview') {
           @if (focusPlan(); as fp) {
+
+            @if (staleDebts().length) {
+              <div class="ov-stale">
+                <span>📅</span>
+                <p>
+                  <strong>{{ staleDebts().length === 1 ? '1 dívida usa' : staleDebts().length + ' dívidas usam' }}
+                    o saldo digitado no cadastro</strong>, que não diminui com as parcelas pagas:
+                  {{ staleNames() }}. Em cada uma, clique em Editar e informe a
+                  <strong>data da 1ª parcela</strong> e o <strong>total de parcelas</strong>: o app passa a
+                  calcular sozinho o saldo para quitar hoje.
+                </p>
+              </div>
+            }
 
             @for (issue of fp.issues; track issue.debt.id) {
               <div class="ov-issue">
@@ -296,7 +322,7 @@ function months2text(n: number): string {
                         <th>#</th>
                         <th>Dívida</th>
                         <th>Taxa</th>
-                        <th>Saldo</th>
+                        <th>Saldo hoje</th>
                         <th>Juros/mês</th>
                         <th>Parcela</th>
                         <th>Quitação no plano</th>
@@ -365,8 +391,16 @@ function months2text(n: number): string {
             <!-- Summary cards -->
             <div class="summary-row">
               <div class="scard">
-                <span class="scard__l">Saldo Atual</span>
-                <span class="scard__v">{{ d.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                @if (d.balance_calculated) {
+                  <span class="scard__l">Saldo para quitar hoje</span>
+                  <span class="scard__v">{{ d.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                  <span class="scard__sub">{{ d.installments_paid }} de {{ d.total_installments }} parcelas pagas
+                    @if (d.next_due_date) { · próxima em {{ d.next_due_date | date:'dd/MM/yyyy' }} }</span>
+                } @else {
+                  <span class="scard__l">Saldo (digitado)</span>
+                  <span class="scard__v">{{ d.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                  <a class="scard__sub scard__link" (click)="openForm(d)">Informe a data da 1ª parcela para atualizar sozinho</a>
+                }
               </div>
               <div class="scard">
                 <span class="scard__l">Taxa Mensal</span>
@@ -554,11 +588,25 @@ function months2text(n: number): string {
                 </select>
               </div>
             </div>
+            <div class="mform-contract">
+              <div class="mform-row">
+                <div class="fg">
+                  <label>Data da 1ª parcela</label>
+                  <input [(ngModel)]="form.first_due_date" name="first_due_date" type="date" class="input" />
+                </div>
+                <div class="fg">
+                  <label>Total de parcelas do contrato</label>
+                  <input [(ngModel)]="form.total_installments" name="total_installments"
+                         type="number" min="1" class="input" placeholder="Ex: 36" />
+                </div>
+              </div>
+              <small>{{ contractHint() }}</small>
+            </div>
             <div class="mform-row">
               <div class="fg">
-                <label>Saldo devedor atual *</label>
+                <label>Saldo devedor atual {{ hasContract() ? '(opcional)' : '*' }}</label>
                 <input [(ngModel)]="form.remaining_balance" name="remaining_balance"
-                       type="text" inputmode="decimal" appMoneyMask required class="input" (ngModelChange)="recalcMonths()" />
+                       type="text" inputmode="decimal" appMoneyMask [required]="!hasContract()" class="input" (ngModelChange)="recalcMonths()" />
               </div>
               <div class="fg">
                 <label>Valor original</label>
@@ -695,6 +743,15 @@ function months2text(n: number): string {
     .ov-pill { font-size: .65rem; background: #dc2626; color: #fff; padding: .1rem .45rem; border-radius: 9999px; margin-left: .35rem; vertical-align: middle; }
     .atable-scroll--auto { max-height: none; }
     .ov-order th:nth-child(2) { text-align: left; }
+
+    .debt-card__paid { font-size: .68rem; color: #16a34a; margin-top: .15rem; }
+    .debt-card__paid--stale { color: #9ca3af; }
+    .scard__link { cursor: pointer; color: #2e7736; text-decoration: underline; }
+    .ov-stale { display: flex; gap: .75rem; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: .5rem;
+                padding: .8rem 1rem; margin-bottom: 1rem; font-size: .82rem; color: #1e3a8a; line-height: 1.5; }
+    .ov-stale p { margin: 0; }
+    .mform-contract { background: #f9fafb; border-radius: .5rem; padding: .75rem .875rem .6rem; margin-bottom: .875rem; }
+    .mform-contract small { font-size: .72rem; color: #6b7280; }
 
     /* Main */
     .ds-main { background: #f4f6f8; padding: 1.5rem; overflow-y: auto; }
@@ -887,6 +944,11 @@ function months2text(n: number): string {
     :host-context([data-theme="dark"]) .ov-order__focus td { background: rgba(220,38,38,.12) !important; }
     :host-context([data-theme="dark"]) .ov-order tbody tr:hover td { background: #1e2638 !important; }
     :host-context([data-theme="dark"]) .ov-plan { border-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .ov-stale { background: rgba(59,130,246,.10) !important; border-color: rgba(59,130,246,.3) !important; color: #bfdbfe !important; }
+    :host-context([data-theme="dark"]) .mform-contract { background: #1e2638 !important; }
+    :host-context([data-theme="dark"]) .mform-contract small { color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .debt-card__paid { color: #4ade80 !important; }
+    :host-context([data-theme="dark"]) .debt-card__paid--stale { color: #5d6b84 !important; }
     :host-context([data-theme="dark"]) .ov-plan__head,
     :host-context([data-theme="dark"]) .ov-plan__parts li span:last-child { color: #c5cdd9 !important; }
     :host-context([data-theme="dark"]) .ov-plan__parts li { border-top-color: #232d42 !important; color: #8393ad !important; }
@@ -934,12 +996,19 @@ export class DebtStrategyComponent implements OnInit {
   ];
 
   // ── Computed ────────────────────────────────────────────────────────
+  /** Contrato Price com data e total: prazo e juros restantes saem dele, exatos. */
+  private fromContract(d: Debt): boolean {
+    return !!d.balance_calculated && d.system !== 'sac' && d.remaining_months > 0;
+  }
   currentMonths = computed(() => {
     const d = this.selected(); if (!d) return 0;
+    if (this.fromContract(d)) return d.remaining_months;
     return calcMonths(d.remaining_balance, d.monthly_rate, d.monthly_payment);
   });
   currentInterest = computed(() => {
     const d = this.selected(); if (!d) return 0;
+    // Pagando até o fim: parcelas que faltam − valor para quitar hoje.
+    if (this.fromContract(d)) return Math.max(0, d.remaining_months * d.monthly_payment - d.remaining_balance);
     return calcInterestTotal(d.remaining_balance, d.monthly_rate, d.monthly_payment);
   });
   simMonths = computed(() => {
@@ -1099,14 +1168,55 @@ export class DebtStrategyComponent implements OnInit {
       name: '', type: 'personal_loan', system: 'price',
       original_amount: null, remaining_balance: null,
       monthly_rate_pct: null, monthly_payment: null,
-      remaining_months: null, notes: ''
+      remaining_months: null, notes: '',
+      first_due_date: '', total_installments: null,
     };
   }
+
+  hasContract(): boolean {
+    return !!this.form.first_due_date && +this.form.total_installments > 0;
+  }
+
+  /** Quantas parcelas já venceram até hoje (inclusive), pelo dia da 1ª. */
+  private paidSoFar(first: string, total: number): number {
+    const [y, m, d] = first.split('-').map(Number);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    let paid = 0;
+    while (paid < total) {
+      const due = new Date(y, m - 1 + paid, 1);
+      due.setDate(Math.min(d, new Date(due.getFullYear(), due.getMonth() + 1, 0).getDate()));
+      if (due > today) break;
+      paid++;
+    }
+    return paid;
+  }
+
+  contractHint(): string {
+    if (!this.hasContract()) {
+      return 'Com a data da 1ª parcela e o total de parcelas, o saldo para quitar hoje é calculado sozinho e ' +
+             'diminui a cada parcela paga. Sem eles, vale o saldo digitado abaixo.';
+    }
+    const total = +this.form.total_installments;
+    const paid = this.paidSoFar(this.form.first_due_date, total);
+    return `${paid} de ${total} parcelas já venceram; faltam ${total - paid}. ` +
+           'O saldo para quitar hoje é calculado com a taxa e a parcela informadas.';
+  }
+
+  staleDebts = computed(() => this.debts().filter(d => !d.balance_calculated && d.remaining_balance > 0));
+  staleNames = computed(() => this.staleDebts().map(d => d.name).join(', '));
 
   openForm(d?: Debt) {
     if (d) {
       this.editingDebt.set(d);
-      this.form = { ...d, monthly_rate_pct: +(d.monthly_rate * 100).toFixed(4) };
+      // O saldo do formulário é o digitado (stored_balance), não o calculado
+      // para hoje — senão salvar sem mudar nada congelaria o valor de hoje.
+      this.form = {
+        ...d,
+        remaining_balance: d.stored_balance ?? d.remaining_balance,
+        monthly_rate_pct: +(d.monthly_rate * 100).toFixed(4),
+        first_due_date: d.first_due_date ?? '',
+        total_installments: d.total_installments || null,
+      };
     } else {
       this.editingDebt.set(null);
       this.form = this.emptyForm();
@@ -1137,11 +1247,16 @@ export class DebtStrategyComponent implements OnInit {
       ...this.form,
       monthly_rate:      +this.form.monthly_rate_pct / 100,
       original_amount:   +this.form.original_amount || +this.form.remaining_balance,
-      remaining_balance: +this.form.remaining_balance,
+      remaining_balance: +this.form.remaining_balance || +this.form.original_amount || 0,
       monthly_payment:   +this.form.monthly_payment,
       remaining_months:  +this.form.remaining_months || 0,
+      first_due_date:    this.hasContract() ? this.form.first_due_date : '',
+      total_installments: this.hasContract() ? +this.form.total_installments : 0,
     };
     delete payload.monthly_rate_pct;
+    for (const k of ['balance_calculated', 'stored_balance', 'installments_paid', 'next_due_date', 'id', 'created_at']) {
+      delete payload[k];
+    }
 
     const req = this.editingDebt()
       ? this.api.put<any>(`/debts/${this.editingDebt()!.id}`, payload)

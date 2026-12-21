@@ -6,6 +6,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	"github.com/dsfr/finance/internal/debtcalc"
 )
 
 // FinanceProfileService monta o retrato financeiro agregado do workspace e
@@ -74,9 +76,10 @@ func (s *FinanceProfileService) DebtDetail(ctx context.Context, wsID string) (*D
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT name, COALESCE(type,''), COALESCE(remaining_balance,0),
 		       COALESCE(monthly_rate,0), COALESCE(monthly_payment,0),
-		       COALESCE(remaining_months,0)
+		       COALESCE(remaining_months,0), COALESCE(system,'price'),
+		       COALESCE(original_amount,0), first_due_date, COALESCE(total_installments,0)
 		  FROM debts
-		 WHERE workspace_id=$1 AND COALESCE(remaining_balance,0) > 0
+		 WHERE workspace_id=$1
 		 ORDER BY remaining_balance DESC`, wsID)
 	if err != nil {
 		return nil, err
@@ -88,10 +91,24 @@ func (s *FinanceProfileService) DebtDetail(ctx context.Context, wsID string) (*D
 		var d DebtItem
 		// monthly_rate é guardado como fração (0.015 = 1,5% a.m.); o modelo
 		// lê melhor em percentual, então convertemos na saída.
-		var rate float64
+		var rate, orig float64
+		var sys string
+		var firstDue sql.NullTime
+		var total int
 		if err := rows.Scan(&d.Nome, &d.Tipo, &d.Saldo, &rate,
-			&d.Parcela, &d.ParcelasRestant); err != nil {
+			&d.Parcela, &d.ParcelasRestant, &sys, &orig, &firstDue, &total); err != nil {
 			return nil, err
+		}
+		// Mesmo saldo da tela: atualizado para hoje quando o contrato tem
+		// data da 1ª parcela e total de parcelas.
+		terms := debtcalc.Terms{System: sys, MonthlyRate: rate, MonthlyPayment: d.Parcela,
+			OriginalAmount: orig, TotalInstallments: total}
+		if firstDue.Valid {
+			terms.FirstDueDate = firstDue.Time
+		}
+		d.Saldo, d.ParcelasRestant, _, _ = debtcalc.Current(d.Saldo, d.ParcelasRestant, terms, time.Now())
+		if d.Saldo <= 0 {
+			continue
 		}
 		d.JurosNoMes = round2(d.Saldo * rate)
 		d.JurosMensalPct = round2(rate * 100)
