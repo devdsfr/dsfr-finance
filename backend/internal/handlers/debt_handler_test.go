@@ -11,6 +11,7 @@ import (
 
 	"github.com/dsfr/finance/internal/debtcalc"
 	"github.com/dsfr/finance/internal/handlers"
+	"github.com/gin-gonic/gin"
 )
 
 func listDebts(t *testing.T, w ws, h *handlers.DebtHandler) []map[string]interface{} {
@@ -117,5 +118,86 @@ func TestDebt_EditarCamposDoContrato(t *testing.T) {
 	b["first_due_date"] = "10/01/2026"
 	if code := put(b); code != http.StatusBadRequest {
 		t.Errorf("data inválida aceita: %d", code)
+	}
+}
+
+func doJSON(t *testing.T, w ws, method, route, path string, h func(*gin.Context), body interface{}) int {
+	t.Helper()
+	var rdr *bytes.Reader
+	if body != nil {
+		buf, _ := json.Marshal(body)
+		rdr = bytes.NewReader(buf)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, rdr)
+	req.Header.Set("Content-Type", "application/json")
+	router(w, method, route, h).ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// Quitar tira a dívida do saldo, guarda data e valor, e pode ser desfeito.
+func TestDebt_QuitarEDesfazer(t *testing.T) {
+	db := openDB(t)
+	w := newWorkspace(t, db, "DB4")
+	h := handlers.NewDebtHandler(db)
+	post(t, router(w, http.MethodPost, "/debts", h.Create), "/debts", map[string]interface{}{
+		"name": "Santander Cartão", "remaining_balance": 21606.27, "monthly_rate": 0.0569, "monthly_payment": 3299.0})
+	id := listDebts(t, w, h)[0]["id"].(string)
+
+	code := doJSON(t, w, http.MethodPost, "/debts/:id/payoff", "/debts/"+id+"/payoff", h.PayOff,
+		map[string]interface{}{"date": "2026-12-21", "amount": 21500.0})
+	if code != http.StatusOK {
+		t.Fatalf("payoff: %d", code)
+	}
+	d := listDebts(t, w, h)[0]
+	if d["paid_off_at"] != "2026-12-21" || d["paid_off_amount"].(float64) != 21500 ||
+		d["remaining_balance"].(float64) != 0 || d["stored_balance"].(float64) != 21606.27 {
+		t.Errorf("quitada: %+v", d)
+	}
+
+	var total float64
+	if err := db.QueryRow(`SELECT COALESCE(SUM(remaining_balance),0) FROM debts WHERE workspace_id=$1 AND paid_off_at IS NULL`,
+		w.ID).Scan(&total); err != nil || total != 0 {
+		t.Errorf("soma de dívidas ativas = %v (%v)", total, err)
+	}
+
+	if code := doJSON(t, w, http.MethodDelete, "/debts/:id/payoff", "/debts/"+id+"/payoff", h.UndoPayOff, nil); code != http.StatusOK {
+		t.Fatalf("undo: %d", code)
+	}
+	if d := listDebts(t, w, h)[0]; d["paid_off_at"] != nil || d["remaining_balance"].(float64) != 21606.27 {
+		t.Errorf("não desfez: %+v", d)
+	}
+}
+
+func TestDebt_QuitarValidacoes(t *testing.T) {
+	db := openDB(t)
+	w := newWorkspace(t, db, "DB5")
+	other := newWorkspace(t, db, "DB6")
+	h := handlers.NewDebtHandler(db)
+	post(t, router(w, http.MethodPost, "/debts", h.Create), "/debts", map[string]interface{}{
+		"name": "X", "remaining_balance": 1000.0, "monthly_rate": 0.02, "monthly_payment": 100.0})
+	id := listDebts(t, w, h)[0]["id"].(string)
+	route, path := "/debts/:id/payoff", "/debts/"+id+"/payoff"
+
+	future := time.Now().AddDate(0, 0, 3).Format("2006-01-02")
+	cases := map[string]struct {
+		w    ws
+		body map[string]interface{}
+		want int
+	}{
+		"data inválida":          {w, map[string]interface{}{"date": "21/12/2026", "amount": 10.0}, http.StatusBadRequest},
+		"data no futuro":         {w, map[string]interface{}{"date": future, "amount": 10.0}, http.StatusBadRequest},
+		"valor negativo":         {w, map[string]interface{}{"date": "2026-12-01", "amount": -1.0}, http.StatusBadRequest},
+		"dívida de outro espaço": {other, map[string]interface{}{"date": "2026-12-01", "amount": 10.0}, http.StatusNotFound},
+	}
+	for name, c := range cases {
+		if code := doJSON(t, c.w, http.MethodPost, route, path, h.PayOff, c.body); code != c.want {
+			t.Errorf("%s: %d, esperado %d", name, code, c.want)
+		}
+	}
+	if d := listDebts(t, w, h)[0]; d["paid_off_at"] != nil {
+		t.Errorf("quitou com dados inválidos: %+v", d)
 	}
 }

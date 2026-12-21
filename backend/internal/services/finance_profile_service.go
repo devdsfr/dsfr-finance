@@ -79,7 +79,7 @@ func (s *FinanceProfileService) DebtDetail(ctx context.Context, wsID string) (*D
 		       COALESCE(remaining_months,0), COALESCE(system,'price'),
 		       COALESCE(original_amount,0), first_due_date, COALESCE(total_installments,0)
 		  FROM debts
-		 WHERE workspace_id=$1
+		 WHERE workspace_id=$1 AND paid_off_at IS NULL
 		 ORDER BY remaining_balance DESC`, wsID)
 	if err != nil {
 		return nil, err
@@ -227,7 +227,7 @@ func (s *FinanceProfileService) Build(ctx context.Context, wsID string) (*Financ
 
 	// Dívidas cadastradas
 	_ = s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(remaining_balance),0) FROM debts WHERE workspace_id=$1`,
+		`SELECT COALESCE(SUM(remaining_balance),0) FROM debts WHERE workspace_id=$1 AND paid_off_at IS NULL`,
 		wsID).Scan(&p.DividasTotal)
 
 	// Faturas de cartão em aberto

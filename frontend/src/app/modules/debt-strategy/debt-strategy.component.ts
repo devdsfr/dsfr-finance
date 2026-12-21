@@ -9,7 +9,8 @@ import { PlanService } from '../../core/services/plan.service';
 import { MoneyMaskDirective } from '../../shared/directives/money-mask.directive';
 import { ConfirmModalComponent } from '../../shared/components/confirm-modal/confirm-modal.component';
 import { FinanceAgentPanelComponent } from '../../shared/components/finance-agent-panel.component';
-import { buildFocusPlan, suggestedExtra, ReliefDebt, reliefSummary, bestReliefWithin, reliefPer1000 } from './debt-plan';
+import { buildFocusPlan, suggestedExtra, ReliefDebt, reliefSummary, bestReliefWithin, reliefPer1000,
+         TimelineDebt, loanTimeline, addMonthsISO } from './debt-plan';
 
 interface Debt {
   id: string; name: string; type: string; system: string;
@@ -23,6 +24,9 @@ interface Debt {
    */
   balance_calculated?: boolean; stored_balance?: number;
   installments_paid?: number; next_due_date?: string;
+  /** Quitação registrada: data (AAAA-MM-DD) e valor pago. */
+  paid_off_at?: string | null; paid_off_amount?: number;
+  created_at?: string;
 }
 
 interface AmorRow {
@@ -64,6 +68,17 @@ function fv(pmt: number, r: number, n: number): number {
   return pmt * ((Math.pow(1 + r, n) - 1) / r);
 }
 const MONTH_ABBR = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
+
+/** Passo "redondo" para o eixo (1, 2, 5 × 10^k). */
+function niceStep(raw: number): number {
+  const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1))));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+/** R$ curto para eixo: R$ 12 mil, R$ 950. */
+function brlShort(v: number): string {
+  return v >= 1000 ? `R$ ${(v / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} mil` : `R$ ${Math.round(v)}`;
+}
 
 /** Competência da parcela n (parcela 1 = próximo mês). */
 function dueDateFor(n: number): { label: string; year: number } {
@@ -167,7 +182,17 @@ function months2text(n: number): string {
           </div>
         }
 
-        @if (!loading() && debts().length === 0) {
+        @if (paidDebts().length) {
+          <div class="paid-head">✅ Quitadas ({{ paidDebts().length }})</div>
+          @for (d of paidDebts(); track d.id) {
+            <div class="debt-card debt-card--paidoff" [class.debt-card--active]="selected()?.id === d.id" (click)="select(d)">
+              <div class="debt-card__name">✓ {{ d.name }}</div>
+              <div class="debt-card__paid">quitada em {{ d.paid_off_at | date:'dd/MM/yyyy' }}</div>
+            </div>
+          }
+        }
+
+        @if (!loading() && allDebts().length === 0) {
           <div class="empty-sidebar">
             <p>Nenhuma dívida cadastrada.</p>
             <p>Cadastre financiamentos, consórcios, empréstimos e simule estratégias para quitá-los.</p>
@@ -178,7 +203,7 @@ function months2text(n: number): string {
       <!-- ── Main ─────────────────────────────────────────────────────── -->
       <main class="ds-main">
 
-        @if (debts().length > 0) {
+        @if (allDebts().length > 0) {
           <div class="tabs" role="tablist">
             <button role="tab" class="tab" [class.tab--active]="tab() === 'overview'"
                     [attr.aria-selected]="tab() === 'overview'" (click)="tab.set('overview')">
@@ -192,7 +217,13 @@ function months2text(n: number): string {
         }
 
         <!-- ── Visão Geral: qual dívida atacar e quanto isso economiza ── -->
-        @if (debts().length > 0 && tab() === 'overview') {
+        @if (allDebts().length > 0 && tab() === 'overview') {
+          @if (debts().length === 0) {
+            <div class="ov-hero ov-hero--done">
+              <span class="ov-hero__kicker">🎉 Nenhum empréstimo ativo</span>
+              <h1 class="ov-hero__name">Todas as dívidas cadastradas estão quitadas</h1>
+            </div>
+          }
           @if (focusPlan(); as fp) {
 
             @if (staleDebts().length) {
@@ -308,6 +339,79 @@ function months2text(n: number): string {
               </div>
 
 
+            <!-- ── Linha do tempo: empréstimos ativos mês a mês ── -->
+            @if (timeline().length > 1) {
+              <div class="panel tl">
+                <div class="tl__head">
+                  <div>
+                    <h3>📈 Linha do tempo dos seus empréstimos</h3>
+                    <p>
+                      Hoje: <strong>{{ debts().length }} {{ debts().length === 1 ? 'empréstimo ativo' : 'empréstimos ativos' }}</strong>,
+                      {{ totalMonthly() | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}/mês em parcelas.
+                      @if (paidDebts().length) {
+                        {{ paidDebts().length }} {{ paidDebts().length === 1 ? 'quitado' : 'quitados' }}.
+                      }
+                      @if (lastEnd()) { Pagando só as parcelas, o último termina em {{ lastEnd() }}. }
+                    </p>
+                  </div>
+                  <div class="seg">
+                    <button type="button" [class.seg--on]="tlMetric() === 'count'" (click)="tlMetric.set('count')">Quantidade</button>
+                    <button type="button" [class.seg--on]="tlMetric() === 'monthly'" (click)="tlMetric.set('monthly')">Parcela mensal</button>
+                  </div>
+                </div>
+
+                @if (tlChart(); as ch) {
+                  <div class="tl__info">
+                    @if (ch.hover; as h) {
+                      <strong>{{ h.label }}</strong>:
+                      {{ h.count }} {{ h.count === 1 ? 'empréstimo' : 'empréstimos' }} ·
+                      {{ h.monthly | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}/mês
+                      @for (e of h.events; track e.name) {
+                        <span class="tl__ev" [class.tl__ev--paid]="e.kind === 'paid'">
+                          {{ e.kind === 'paid' ? '✓ quitado:' : 'última parcela:' }} {{ e.name }}
+                        </span>
+                      }
+                    } @else {
+                      Passe o mouse (ou toque) no gráfico para ver cada mês.
+                    }
+                  </div>
+                  <svg class="tl__svg" [attr.viewBox]="'0 0 ' + ch.w + ' ' + ch.h" preserveAspectRatio="none"
+                       role="img" aria-label="Quantidade de empréstimos ativos por mês" (mouseleave)="tlHover.set(-1)">
+                    @for (t of ch.yTicks; track t.v) {
+                      <line class="tl__grid" [attr.x1]="ch.padL" [attr.x2]="ch.w - ch.padR" [attr.y1]="t.y" [attr.y2]="t.y" />
+                      <text class="tl__ylab" [attr.x]="ch.padL - 6" [attr.y]="t.y + 3">{{ t.label }}</text>
+                    }
+                    <path class="tl__area" [attr.d]="ch.area" />
+                    <path class="tl__line" [attr.d]="ch.past" />
+                    <path class="tl__line tl__line--future" [attr.d]="ch.future" />
+                    <line class="tl__today" [attr.x1]="ch.todayX" [attr.x2]="ch.todayX" [attr.y1]="ch.padT - 8" [attr.y2]="ch.h - ch.padB" />
+                    <text class="tl__todaylab" [attr.x]="ch.todayX" [attr.y]="ch.padT - 11">hoje</text>
+                    @for (m of ch.markers; track m.key) {
+                      <circle [attr.cx]="m.x" [attr.cy]="m.y" [attr.r]="m.paid ? 6 : 4"
+                              [class.tl__dot--paid]="m.paid" class="tl__dot"><title>{{ m.title }}</title></circle>
+                      @if (m.paid) { <text class="tl__check" [attr.x]="m.x" [attr.y]="m.y + 3">✓</text> }
+                    }
+                    @for (xl of ch.xLabels; track xl.x) {
+                      <text class="tl__xlab" [attr.x]="xl.x" [attr.y]="ch.h - 8">{{ xl.label }}</text>
+                    }
+                    @if (ch.hoverX !== null) {
+                      <line class="tl__cursor" [attr.x1]="ch.hoverX" [attr.x2]="ch.hoverX" [attr.y1]="ch.padT" [attr.y2]="ch.h - ch.padB" />
+                    }
+                    @for (b of ch.bands; track b.i) {
+                      <rect class="tl__band" [attr.x]="b.x" [attr.y]="0" [attr.width]="b.w" [attr.height]="ch.h"
+                            (mouseenter)="tlHover.set(b.i)" (click)="tlHover.set(b.i)" />
+                    }
+                  </svg>
+                  <div class="tl__legend">
+                    <span><i class="lg lg--line"></i> até hoje</span>
+                    <span><i class="lg lg--dash"></i> previsão pagando só as parcelas</span>
+                    <span><i class="lg lg--paid">✓</i> quitado por você</span>
+                    <span><i class="lg lg--end"></i> última parcela prevista</span>
+                  </div>
+                }
+              </div>
+            }
+
             <!-- ── Simulador de alívio: quitar alguns empréstimos agora ── -->
             <div class="panel rl">
               <div class="rl__head">
@@ -395,6 +499,7 @@ function months2text(n: number): string {
                         <th>Juros/mês</th>
                         <th>Parcela</th>
                         <th>Quitação no plano</th>
+                        <th></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -407,6 +512,7 @@ function months2text(n: number): string {
                           <td class="red">{{ d.remaining_balance * d.monthly_rate | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</td>
                           <td>{{ d.monthly_payment | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</td>
                           <td class="green">{{ dueLabel(fp.planPaidOffAt[d.id]) }}</td>
+                          <td><button type="button" class="btn btn--pay btn--xs" (click)="$event.stopPropagation(); openPayoffById(d.id)">✓ Quitar</button></td>
                         </tr>
                       }
                     </tbody>
@@ -433,7 +539,7 @@ function months2text(n: number): string {
             disclaimer="Analiso ordem de quitação e custo de juros. Não recomendo investimentos específicos." />
         }
 
-        @if (!loading() && debts().length === 0) {
+        @if (!loading() && allDebts().length === 0) {
           <div class="welcome">
             <div class="welcome__icon">📊</div>
             <h2>Estratégia de Quitação de Dívidas</h2>
@@ -443,6 +549,31 @@ function months2text(n: number): string {
         }
 
         @if (tab() === 'detail' && selected(); as d) {
+          @if (d.paid_off_at) {
+            <div class="detail">
+              <div class="detail__head">
+                <div>
+                  <span class="type-badge">{{ typeLabel(d.type) }}</span>
+                  <h1>{{ d.name }}</h1>
+                </div>
+                <div class="detail__actions">
+                  <button class="btn btn--outline btn--sm" (click)="undoPayoff(d)">Desfazer quitação</button>
+                  <button class="btn btn--danger btn--sm" (click)="remove(d)">Excluir</button>
+                </div>
+              </div>
+              <div class="paid-banner">
+                <span class="paid-banner__icon">✅</span>
+                <div>
+                  <strong>Quitada em {{ d.paid_off_at | date:'dd/MM/yyyy' }}</strong>
+                  <p>
+                    Valor pago na quitação: {{ d.paid_off_amount | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}.
+                    São {{ d.monthly_payment | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} a menos por mês em parcelas.
+                    Ela não entra mais no saldo, no plano nem no simulador, e fica na linha do tempo como quitada.
+                  </p>
+                </div>
+              </div>
+            </div>
+          } @else {
           <div class="detail">
 
             <!-- Header -->
@@ -452,6 +583,7 @@ function months2text(n: number): string {
                 <h1>{{ d.name }}</h1>
               </div>
               <div class="detail__actions">
+                <button class="btn btn--pay btn--sm" (click)="openPayoff(d)">✓ Quitar</button>
                 <button class="btn btn--outline btn--sm" (click)="openForm(d)">Editar</button>
                 <button class="btn btn--danger btn--sm" (click)="remove(d)">Excluir</button>
               </div>
@@ -632,9 +764,43 @@ function months2text(n: number): string {
             </div>
 
           </div>
+          }
         }
       </main>
     </div>
+
+    <!-- ── Modal de quitação ─────────────────────────────────────────── -->
+    @if (payoffDebt(); as pd) {
+      <div class="overlay" appDismissOnBackdrop (backdropDismiss)="payoffDebt.set(null)">
+        <div class="modal modal--sm">
+          <h2>✓ Quitar {{ pd.name }}</h2>
+          <p class="po__lead">Registre que você quitou este empréstimo. Ele sai do saldo, do plano e do simulador,
+            e fica no histórico como quitado. Dá para desfazer depois.</p>
+          <div class="mform-row">
+            <div class="fg">
+              <label for="po-date">Data da quitação</label>
+              <input id="po-date" type="date" class="input" [max]="todayISO" [(ngModel)]="payoffDate" name="po-date" />
+            </div>
+            <div class="fg">
+              <label for="po-amt">Valor pago</label>
+              <input id="po-amt" type="text" inputmode="decimal" appMoneyMask class="input" [(ngModel)]="payoffAmount" name="po-amt" />
+            </div>
+          </div>
+          <div class="po__gain">
+            <div><span>Parcela que deixa de pagar</span><strong>{{ pd.monthly_payment | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}/mês</strong></div>
+            @if (payoffInterestAvoided(pd) !== null) {
+              <div><span>Juros que deixa de pagar</span><strong>{{ payoffInterestAvoided(pd) | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</strong></div>
+            }
+          </div>
+          <div class="mform-actions">
+            <button type="button" class="btn btn--ghost" (click)="payoffDebt.set(null)">Cancelar</button>
+            <button type="button" class="btn btn--pay" [disabled]="!payoffDate || payoffSaving()" (click)="confirmPayoff()">
+              {{ payoffSaving() ? 'Salvando…' : 'Confirmar quitação' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    }
 
     <!-- ── Modal form ────────────────────────────────────────────────── -->
     @if (showForm()) {
@@ -821,6 +987,59 @@ function months2text(n: number): string {
     .ov-stale p { margin: 0; }
     .mform-contract { background: #f9fafb; border-radius: .5rem; padding: .75rem .875rem .6rem; margin-bottom: .875rem; }
     .mform-contract small { font-size: .72rem; color: #6b7280; }
+
+    /* Quitação */
+    .btn--pay { background: #16a34a; color: #fff; border: 1px solid #16a34a; font-weight: 600; }
+    .btn--pay:hover:not(:disabled) { background: #15803d; }
+    .btn--pay:disabled { opacity: .6; cursor: default; }
+    .btn--xs { padding: .2rem .55rem; font-size: .72rem; border-radius: .35rem; white-space: nowrap; }
+    .paid-head { font-size: .72rem; font-weight: 700; color: #16a34a; text-transform: uppercase; letter-spacing: .05em; margin: 1rem 0 .4rem; }
+    .debt-card--paidoff { opacity: .75; background: #f0fdf4; border-color: #bbf7d0; }
+    .debt-card--paidoff .debt-card__name { color: #166534; }
+    .paid-banner { display: flex; gap: .9rem; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: .6rem; padding: 1rem 1.2rem; }
+    .paid-banner__icon { font-size: 1.6rem; }
+    .paid-banner strong { font-size: 1rem; color: #166534; }
+    .paid-banner p { margin: .3rem 0 0; font-size: .85rem; color: #374151; line-height: 1.5; }
+    .modal--sm { max-width: 480px; }
+    .po__lead { font-size: .83rem; color: #6b7280; margin: -.25rem 0 1rem; line-height: 1.5; }
+    .po__gain { display: flex; gap: .75rem; margin: .25rem 0 1rem; }
+    .po__gain > div { flex: 1; background: #f0fdf4; border-radius: .5rem; padding: .6rem .75rem; display: flex; flex-direction: column; gap: .15rem; }
+    .po__gain span { font-size: .68rem; color: #166534; text-transform: uppercase; letter-spacing: .04em; }
+    .po__gain strong { font-size: 1rem; color: #14532d; }
+    .ov-hero--done { border-left-color: #16a34a; }
+    .ov-hero--done .ov-hero__kicker { color: #16a34a; }
+
+    /* Linha do tempo */
+    .tl__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; margin-bottom: .5rem; }
+    .tl__head h3 { margin: 0 0 .2rem; }
+    .tl__head p { margin: 0; font-size: .82rem; color: #4b5563; }
+    .seg { display: inline-flex; border: 1px solid #d1d5db; border-radius: .45rem; overflow: hidden; }
+    .seg button { background: #fff; border: none; padding: .35rem .7rem; font-size: .75rem; color: #4b5563; cursor: pointer; }
+    .seg button + button { border-left: 1px solid #d1d5db; }
+    .seg .seg--on { background: #2e7736; color: #fff; font-weight: 600; }
+    .tl__info { min-height: 1.4rem; font-size: .78rem; color: #374151; margin: .25rem 0 .25rem; }
+    .tl__ev { margin-left: .4rem; padding: .05rem .4rem; border-radius: 9999px; background: #f3f4f6; color: #4b5563; font-size: .72rem; }
+    .tl__ev--paid { background: #dcfce7; color: #166534; font-weight: 600; }
+    .tl__svg { width: 100%; height: 230px; display: block; overflow: visible; }
+    .tl__grid { stroke: #f0f0f0; stroke-width: 1; }
+    .tl__ylab { font-size: 10px; fill: #9ca3af; text-anchor: end; }
+    .tl__xlab { font-size: 10px; fill: #9ca3af; text-anchor: middle; }
+    .tl__area { fill: rgba(46,119,54,.08); }
+    .tl__line { fill: none; stroke: #2e7736; stroke-width: 2.5; stroke-linejoin: round; }
+    .tl__line--future { stroke-dasharray: 6 4; stroke-width: 2; }
+    .tl__today { stroke: #dc2626; stroke-width: 1.2; stroke-dasharray: 3 3; }
+    .tl__todaylab { font-size: 10px; fill: #dc2626; text-anchor: middle; font-weight: 700; }
+    .tl__dot { fill: #fff; stroke: #6b7280; stroke-width: 1.5; }
+    .tl__dot--paid { fill: #16a34a; stroke: #fff; stroke-width: 2; }
+    .tl__check { font-size: 9px; fill: #fff; text-anchor: middle; font-weight: 800; pointer-events: none; }
+    .tl__cursor { stroke: #9ca3af; stroke-width: 1; }
+    .tl__band { fill: transparent; cursor: crosshair; }
+    .tl__legend { display: flex; gap: 1rem; flex-wrap: wrap; font-size: .72rem; color: #6b7280; margin-top: .35rem; }
+    .lg { display: inline-block; vertical-align: middle; margin-right: .25rem; }
+    .lg--line { width: 18px; height: 0; border-top: 2.5px solid #2e7736; }
+    .lg--dash { width: 18px; height: 0; border-top: 2px dashed #2e7736; }
+    .lg--paid { width: 13px; height: 13px; border-radius: 50%; background: #16a34a; color: #fff; font-size: 8px; text-align: center; line-height: 13px; font-style: normal; font-weight: 800; }
+    .lg--end { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid #6b7280; background: #fff; }
 
     /* Simulador de alívio */
     .rl__head { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: .875rem; }
@@ -1049,6 +1268,25 @@ function months2text(n: number): string {
     :host-context([data-theme="dark"]) .ov-order__focus td { background: rgba(220,38,38,.12) !important; }
     :host-context([data-theme="dark"]) .ov-order tbody tr:hover td { background: #1e2638 !important; }
     :host-context([data-theme="dark"]) .ov-plan { border-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .debt-card--paidoff { background: rgba(34,197,94,.08) !important; border-color: rgba(34,197,94,.3) !important; }
+    :host-context([data-theme="dark"]) .debt-card--paidoff .debt-card__name,
+    :host-context([data-theme="dark"]) .paid-banner strong { color: #86efac !important; }
+    :host-context([data-theme="dark"]) .paid-banner { background: rgba(34,197,94,.08) !important; border-color: rgba(34,197,94,.3) !important; }
+    :host-context([data-theme="dark"]) .paid-banner p,
+    :host-context([data-theme="dark"]) .tl__head p,
+    :host-context([data-theme="dark"]) .tl__info { color: #c5cdd9 !important; }
+    :host-context([data-theme="dark"]) .po__gain > div { background: rgba(34,197,94,.10) !important; }
+    :host-context([data-theme="dark"]) .po__gain span { color: #86efac !important; }
+    :host-context([data-theme="dark"]) .po__gain strong { color: #e2e8f5 !important; }
+    :host-context([data-theme="dark"]) .seg { border-color: #2a3550 !important; }
+    :host-context([data-theme="dark"]) .seg button { background: #161c28 !important; color: #8393ad !important; border-color: #2a3550 !important; }
+    :host-context([data-theme="dark"]) .seg .seg--on { background: #2e7736 !important; color: #fff !important; }
+    :host-context([data-theme="dark"]) .tl__grid { stroke: #232d42 !important; }
+    :host-context([data-theme="dark"]) .tl__line { stroke: #4ade80 !important; }
+    :host-context([data-theme="dark"]) .tl__area { fill: rgba(74,222,128,.08) !important; }
+    :host-context([data-theme="dark"]) .tl__dot { fill: #161c28 !important; stroke: #8393ad !important; }
+    :host-context([data-theme="dark"]) .tl__ev { background: #1e2638 !important; color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .tl__ev--paid { background: rgba(34,197,94,.15) !important; color: #86efac !important; }
     :host-context([data-theme="dark"]) .rl-tile { background: #161c28 !important; border-color: #2a3550 !important; }
     :host-context([data-theme="dark"]) .rl-tile--on { background: rgba(34,197,94,.10) !important; border-color: #22c55e !important; }
     :host-context([data-theme="dark"]) .rl-tile__name,
@@ -1083,7 +1321,12 @@ export class DebtStrategyComponent implements OnInit {
   ];
 
   loading     = signal(true);
-  debts       = signal<Debt[]>([]);
+  /** Todas as dívidas, inclusive as quitadas. */
+  allDebts    = signal<Debt[]>([]);
+  /** Só as ativas: tudo que calcula saldo, plano e alívio usa esta lista. */
+  debts       = computed(() => this.allDebts().filter(d => !d.paid_off_at));
+  paidDebts   = computed(() => this.allDebts().filter(d => !!d.paid_off_at)
+                  .sort((a, b) => (b.paid_off_at ?? '').localeCompare(a.paid_off_at ?? '')));
   selected    = signal<Debt | null>(null);
   showForm    = signal(false);
   saving      = signal(false);
@@ -1165,6 +1408,133 @@ export class DebtStrategyComponent implements OnInit {
   });
 
   focusPlan = computed(() => buildFocusPlan(this.debts(), this.extraPayment()));
+
+  // ── Quitação ─────────────────────────────────────────────────────────
+  payoffDebt   = signal<Debt | null>(null);
+  payoffSaving = signal(false);
+  payoffDate   = '';
+  payoffAmount: number | null = null;
+  readonly todayISO = new Date().toLocaleDateString('sv-SE'); // AAAA-MM-DD no fuso local
+
+  openPayoff(d: Debt) {
+    this.payoffDate = this.todayISO;
+    this.payoffAmount = Math.round(d.remaining_balance * 100) / 100;
+    this.payoffDebt.set(d);
+  }
+  openPayoffById(id: string) {
+    const d = this.allDebts().find(x => x.id === id);
+    if (d) this.openPayoff(d);
+  }
+  payoffInterestAvoided(d: Debt): number | null {
+    const j = this.remainingInterestOf(d);
+    return Number.isFinite(j) ? j : null;
+  }
+  confirmPayoff() {
+    const d = this.payoffDebt();
+    if (!d || !this.payoffDate) return;
+    this.payoffSaving.set(true);
+    this.api.post(`/debts/${d.id}/payoff`, { date: this.payoffDate, amount: +(this.payoffAmount ?? 0) || 0 }).subscribe({
+      next: () => {
+        this.payoffSaving.set(false);
+        this.payoffDebt.set(null);
+        this.reliefIds.update(ids => ids.filter(x => x !== d.id));
+        this.toast.success(`${d.name} quitada! ${d.monthly_payment.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}/mês a menos.`);
+        this.selected.set(null);
+        this.tab.set('overview');
+        this.load();
+      },
+      error: (e: any) => {
+        this.payoffSaving.set(false);
+        this.toast.error(e?.error?.error ?? 'Não foi possível registrar a quitação.');
+      },
+    });
+  }
+  undoPayoff(d: Debt) {
+    this.api.delete(`/debts/${d.id}/payoff`).subscribe(() => {
+      this.toast.success(`Quitação de ${d.name} desfeita`);
+      this.load();
+    });
+  }
+
+  // ── Linha do tempo ───────────────────────────────────────────────────
+  tlMetric = signal<'count' | 'monthly'>('count');
+  tlHover  = signal(-1);
+
+  totalMonthly = computed(() => this.debts().reduce((s, d) => s + d.monthly_payment, 0));
+
+  /** Último mês com parcela de cada dívida, ou da quitação. */
+  private endOf(d: Debt): string | null {
+    if (d.paid_off_at) return d.paid_off_at;
+    if (d.first_due_date && d.total_installments) return addMonthsISO(d.first_due_date, d.total_installments - 1);
+    const n = d.remaining_months > 0 ? d.remaining_months : calcMonths(d.remaining_balance, d.monthly_rate, d.monthly_payment);
+    if (n >= 9999) return null;
+    return addMonthsISO(new Date(), n); // parcela 1 = próximo mês
+  }
+
+  timeline = computed(() => {
+    const items: TimelineDebt[] = this.allDebts().map(d => ({
+      id: d.id, name: d.name, monthly_payment: d.monthly_payment,
+      // Contrato: o empréstimo existe desde o mês anterior à 1ª parcela.
+      start: d.first_due_date ? addMonthsISO(d.first_due_date, -1) : (d.created_at ? d.created_at.slice(0, 10) : null),
+      end: this.endOf(d),
+      paidOff: !!d.paid_off_at,
+    }));
+    return loanTimeline(items, new Date());
+  });
+
+  lastEnd = computed(() => {
+    const ends = this.debts().map(d => this.endOf(d));
+    if (!ends.length || ends.some(e => e === null)) return '';
+    const last = ends.sort().at(-1)!;
+    const [y, m] = last.split('-').map(Number);
+    return `${['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'][m - 1]}/${y}`;
+  });
+
+  tlChart = computed(() => {
+    const pts = this.timeline();
+    const metric = this.tlMetric();
+    const w = 760, h = 230, padL = metric === 'count' ? 28 : 62, padR = 14, padT = 26, padB = 26;
+    const n = pts.length;
+    const val = (i: number) => metric === 'count' ? pts[i].count : pts[i].monthly;
+    const rawMax = Math.max(1, ...pts.map((_, i) => val(i)));
+    const step = metric === 'count' ? Math.max(1, Math.ceil(rawMax / 5)) : niceStep(rawMax / 4);
+    const max = Math.ceil(rawMax / step) * step;
+    const x = (i: number) => padL + (i * (w - padL - padR)) / Math.max(1, n - 1);
+    const y = (v: number) => padT + (1 - v / max) * (h - padT - padB);
+    const todayIdx = Math.max(0, pts.findIndex(p => p.isToday));
+
+    // Degraus: o valor do mês vale até o mês seguinte.
+    const stepPath = (from: number, to: number) => {
+      let d = `M${x(from)},${y(val(from))}`;
+      for (let i = from + 1; i <= to; i++) d += ` H${x(i)} V${y(val(i))}`;
+      return d;
+    };
+    const past = stepPath(0, todayIdx);
+    const future = stepPath(todayIdx, n - 1);
+    const area = stepPath(0, n - 1) + ` V${y(0)} H${x(0)} Z`;
+
+    const yTicks = [];
+    for (let v = 0; v <= max + 1e-9; v += step) {
+      yTicks.push({ v, y: y(v), label: metric === 'count' ? String(v) : brlShort(v) });
+    }
+    const every = Math.max(1, Math.ceil(n / 9));
+    const xLabels = pts.map((p, i) => ({ i, x: x(i), label: p.label }))
+      .filter(l => l.i % every === 0 && Math.abs(l.i - todayIdx) >= Math.ceil(every / 2));
+    const markers = pts.flatMap((p, i) => p.events.map((e, k) => ({
+      key: `${p.key}-${k}`, x: x(i), y: y(val(i)) - (e.kind === 'paid' ? 0 : 0),
+      paid: e.kind === 'paid',
+      title: `${p.label}: ${e.kind === 'paid' ? 'quitado' : 'última parcela'} — ${e.name}`,
+    })));
+    const bw = (w - padL - padR) / Math.max(1, n - 1);
+    const bands = pts.map((_, i) => ({ i, x: x(i) - bw / 2, w: bw }));
+    const hi = this.tlHover();
+    return {
+      w, h, padL, padR, padT, padB, past, future, area, yTicks, xLabels, markers, bands,
+      todayX: x(todayIdx),
+      hover: hi >= 0 && hi < n ? pts[hi] : null,
+      hoverX: hi >= 0 && hi < n ? x(hi) : null,
+    };
+  });
 
   // ── Simulador de alívio ──────────────────────────────────────────────
   reliefIds    = signal<string[]>([]);
@@ -1293,7 +1663,7 @@ export class DebtStrategyComponent implements OnInit {
   load() {
     this.api.get<any>('/debts').subscribe(r => {
       const debts: Debt[] = r.data ?? [];
-      this.debts.set(debts);
+      this.allDebts.set(debts);
       // A dívida selecionada é recarregada para refletir uma edição.
       const sel = this.selected();
       if (sel) this.selected.set(debts.find(d => d.id === sel.id) ?? null);
@@ -1309,12 +1679,12 @@ export class DebtStrategyComponent implements OnInit {
   }
 
   selectById(id: string) {
-    const d = this.debts().find(x => x.id === id);
+    const d = this.allDebts().find(x => x.id === id);
     if (d) this.select(d);
   }
 
   editById(id: string) {
-    const d = this.debts().find(x => x.id === id);
+    const d = this.allDebts().find(x => x.id === id);
     if (d) this.openForm(d);
   }
 

@@ -196,7 +196,8 @@ func (r *GoalRepository) Enrich(g *models.Goal) {
 	case "debt":
 		var remaining, original float64
 		_ = r.db.QueryRow(
-			`SELECT COALESCE(SUM(remaining_balance),0) FROM debts WHERE workspace_id=$1`,
+			// Dívida quitada conta como saldo zero: o progresso da meta sobe.
+			`SELECT COALESCE(SUM(remaining_balance),0) FROM debts WHERE workspace_id=$1 AND paid_off_at IS NULL`,
 			g.WorkspaceID,
 		).Scan(&remaining)
 		_ = r.db.QueryRow(

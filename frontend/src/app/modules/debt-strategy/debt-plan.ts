@@ -262,3 +262,82 @@ export function bestReliefWithin(debts: ReliefDebt[], budget: number): string[] 
   }
   return ids;
 }
+
+// ── Linha do tempo: quantos empréstimos ativos mês a mês ─────────────────
+
+export interface TimelineDebt {
+  id: string;
+  name: string;
+  monthly_payment: number;
+  /** Primeiro mês com o empréstimo (AAAA-MM-DD); null quando não se sabe. */
+  start: string | null;
+  /** Último mês com parcela, ou mês da quitação; null quando não tem fim. */
+  end: string | null;
+  paidOff: boolean;
+}
+
+export interface TimelineEvent { name: string; kind: 'paid' | 'ends'; }
+
+export interface TimelinePoint {
+  /** AAAA-MM */
+  key: string;
+  label: string;
+  count: number;
+  monthly: number;
+  isPast: boolean;
+  isToday: boolean;
+  events: TimelineEvent[];
+}
+
+const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+
+/** Índice absoluto do mês (ano × 12 + mês) de uma data AAAA-MM-DD ou Date. */
+function monthIndex(d: string | Date): number {
+  if (typeof d === 'string') {
+    const [y, m] = d.split('-').map(Number);
+    return y * 12 + (m - 1);
+  }
+  return d.getFullYear() * 12 + d.getMonth();
+}
+
+/**
+ * Pontos mensais da linha do tempo. Um empréstimo conta como ativo do mês de
+ * início até o mês da última parcela (ou da quitação), inclusive. Sem início
+ * conhecido, conta desde o começo do gráfico; sem fim, até o fim do gráfico.
+ * O gráfico começa no primeiro início conhecido (no máximo `maxPast` meses
+ * atrás) e termina no último fim (no máximo `maxFuture` meses à frente).
+ */
+export function loanTimeline(debts: TimelineDebt[], today: Date, maxPast = 24, maxFuture = 120): TimelinePoint[] {
+  const now = monthIndex(today);
+  if (debts.length === 0) return [];
+  const starts = debts.filter(d => d.start).map(d => monthIndex(d.start!));
+  const ends = debts.filter(d => d.end).map(d => monthIndex(d.end!));
+  const first = Math.max(now - maxPast, Math.min(now, ...starts));
+  const hasOpenEnd = debts.some(d => !d.end);
+  const last = Math.min(now + maxFuture, Math.max(now, ...ends, hasOpenEnd ? now + 12 : now));
+
+  const points: TimelinePoint[] = [];
+  for (let m = first; m <= last; m++) {
+    let count = 0, monthly = 0;
+    const events: TimelineEvent[] = [];
+    for (const d of debts) {
+      const s = d.start ? monthIndex(d.start) : -Infinity;
+      const e = d.end ? monthIndex(d.end) : Infinity;
+      if (m >= s && m <= e) { count++; monthly += d.monthly_payment; }
+      if (m === e) events.push({ name: d.name, kind: d.paidOff ? 'paid' : 'ends' });
+    }
+    const y = Math.floor(m / 12), mo = m % 12;
+    points.push({
+      key: `${y}-${String(mo + 1).padStart(2, '0')}`,
+      label: `${MESES[mo]}/${String(y).slice(2)}`,
+      count, monthly, isPast: m < now, isToday: m === now, events,
+    });
+  }
+  return points;
+}
+
+/** Soma n meses a uma data AAAA-MM-DD (dia vira 01). */
+export function addMonthsISO(d: string | Date, n: number): string {
+  const idx = monthIndex(d) + n;
+  return `${Math.floor(idx / 12)}-${String((idx % 12) + 1).padStart(2, '0')}-01`;
+}

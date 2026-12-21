@@ -240,6 +240,8 @@ func main() {
 		auth.POST("/debts", middleware.RequirePremium(db), debtH.Create)
 		auth.PUT("/debts/:id", middleware.RequirePremium(db), debtH.Update)
 		auth.DELETE("/debts/:id", middleware.RequirePremium(db), debtH.Delete)
+		auth.POST("/debts/:id/payoff", middleware.RequirePremium(db), debtH.PayOff)
+		auth.DELETE("/debts/:id/payoff", middleware.RequirePremium(db), debtH.UndoPayOff)
 
 		// Workspace
 		auth.GET("/workspace", workspaceH.GetInfo)

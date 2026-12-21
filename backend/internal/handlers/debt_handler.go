@@ -19,7 +19,7 @@ func (h *DebtHandler) List(c *gin.Context) {
 	rows, err := h.db.QueryContext(c,
 		`SELECT id, name, type, system, original_amount, remaining_balance,
 		        monthly_rate, monthly_payment, remaining_months, notes, created_at,
-		        first_due_date, total_installments
+		        first_due_date, total_installments, paid_off_at, paid_off_amount
 		   FROM debts WHERE workspace_id = $1 ORDER BY created_at DESC`,
 		middleware.GetWorkspaceID(c))
 	if err != nil {
@@ -34,9 +34,10 @@ func (h *DebtHandler) List(c *gin.Context) {
 		var origAmt, balance, rate, payment float64
 		var months, total int
 		var createdAt interface{}
-		var firstDue sql.NullTime
+		var firstDue, paidOffAt sql.NullTime
+		var paidOffAmount sql.NullFloat64
 		if err := rows.Scan(&id, &name, &typ, &sys, &origAmt, &balance, &rate, &payment, &months, &notes, &createdAt,
-			&firstDue, &total); err != nil {
+			&firstDue, &total, &paidOffAt, &paidOffAmount); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
@@ -65,6 +66,17 @@ func (h *DebtHandler) List(c *gin.Context) {
 			if !st.NextDueDate.IsZero() {
 				item["next_due_date"] = st.NextDueDate.Format("2006-01-02")
 			}
+		}
+		// Quitada: não deve mais nada. O saldo digitado continua em
+		// stored_balance para o histórico.
+		item["paid_off_at"] = nil
+		if paidOffAt.Valid {
+			item["paid_off_at"] = paidOffAt.Time.Format("2006-01-02")
+			item["paid_off_amount"] = paidOffAmount.Float64
+			item["remaining_balance"] = 0
+			item["remaining_months"] = 0
+			item["balance_calculated"] = false
+			delete(item, "next_due_date")
 		}
 		data = append(data, item)
 	}
@@ -149,6 +161,58 @@ func (h *DebtHandler) Update(c *gin.Context) {
 func (h *DebtHandler) Delete(c *gin.Context) {
 	h.db.ExecContext(c, `DELETE FROM debts WHERE id=$1 AND workspace_id=$2`,
 		c.Param("id"), middleware.GetWorkspaceID(c))
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// PayOff registra a quitação: data e valor pago. A dívida sai do saldo e do
+// plano, mas fica no histórico.
+func (h *DebtHandler) PayOff(c *gin.Context) {
+	var body struct {
+		Date   string  `json:"date"`
+		Amount float64 `json:"amount"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	date, err := time.Parse("2006-01-02", body.Date)
+	if err != nil || body.Amount < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "data (AAAA-MM-DD) ou valor pago inválido"})
+		return
+	}
+	if date.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "a data da quitação não pode ser no futuro"})
+		return
+	}
+	res, err := h.db.ExecContext(c,
+		`UPDATE debts SET paid_off_at=$1, paid_off_amount=$2, updated_at=NOW()
+		 WHERE id=$3 AND workspace_id=$4`,
+		date, body.Amount, c.Param("id"), middleware.GetWorkspaceID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "dívida não encontrada"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// UndoPayOff desfaz uma quitação registrada por engano.
+func (h *DebtHandler) UndoPayOff(c *gin.Context) {
+	res, err := h.db.ExecContext(c,
+		`UPDATE debts SET paid_off_at=NULL, paid_off_amount=NULL, updated_at=NOW()
+		 WHERE id=$1 AND workspace_id=$2`,
+		c.Param("id"), middleware.GetWorkspaceID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "dívida não encontrada"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
