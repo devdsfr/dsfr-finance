@@ -9,7 +9,7 @@ import { PlanService } from '../../core/services/plan.service';
 import { MoneyMaskDirective } from '../../shared/directives/money-mask.directive';
 import { ConfirmModalComponent } from '../../shared/components/confirm-modal/confirm-modal.component';
 import { FinanceAgentPanelComponent } from '../../shared/components/finance-agent-panel.component';
-import { buildFocusPlan, suggestedExtra } from './debt-plan';
+import { buildFocusPlan, suggestedExtra, ReliefDebt, reliefSummary, bestReliefWithin, reliefPer1000 } from './debt-plan';
 
 interface Debt {
   id: string; name: string; type: string; system: string;
@@ -306,6 +306,75 @@ function months2text(n: number): string {
                   </p>
                 }
               </div>
+
+
+            <!-- ── Simulador de alívio: quitar alguns empréstimos agora ── -->
+            <div class="panel rl">
+              <div class="rl__head">
+                <div>
+                  <h3>🧮 Quanto alivia quitar?</h3>
+                  <p>Marque os empréstimos que você pensa em quitar e veja quanto a sua parcela mensal diminui.</p>
+                </div>
+                <div class="rl__tools">
+                  <label for="rl-budget">Tenho para quitar</label>
+                  <input id="rl-budget" type="text" inputmode="decimal" appMoneyMask class="input input--sm"
+                         [ngModel]="reliefBudget()" (ngModelChange)="reliefBudget.set(+$event || 0)" name="rl-budget" />
+                  <button type="button" class="btn btn--outline btn--sm" (click)="pickBestRelief()"
+                          [disabled]="!reliefBudget()">Escolher para mim</button>
+                  @if (reliefIds().length) {
+                    <button type="button" class="btn btn--ghost btn--sm" (click)="reliefIds.set([])">Limpar</button>
+                  }
+                </div>
+              </div>
+              @if (reliefNote()) { <p class="rl__note">{{ reliefNote() }}</p> }
+
+              <div class="rl__grid">
+                @for (d of reliefDebts(); track d.id) {
+                  <button type="button" class="rl-tile" [class.rl-tile--on]="isRelief(d.id)"
+                          (click)="toggleRelief(d.id)" [attr.aria-pressed]="isRelief(d.id)">
+                    <span class="rl-tile__check">{{ isRelief(d.id) ? '✓' : '' }}</span>
+                    <span class="rl-tile__name">{{ d.name }}</span>
+                    <span class="rl-tile__pmt">{{ d.monthly_payment | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}<small>/mês</small></span>
+                    <span class="rl-tile__bal">Para quitar: {{ d.remaining_balance | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                    <span class="rl-tile__ratio" [class.rl-tile__ratio--top]="d.id === bestRatioId()">
+                      {{ per1000(d) | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}/mês a cada R$ 1.000
+                    </span>
+                  </button>
+                }
+              </div>
+
+              @if (relief(); as r) {
+                @if (r.count > 0) {
+                  <div class="rl-sum">
+                    <div class="rl-sum__main">
+                      <span class="rl-sum__l">Alívio por mês</span>
+                      <span class="rl-sum__v">{{ r.relief | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                      <span class="rl-sum__s">{{ r.reliefShare * 100 | number:'1.0-0' }}% das suas parcelas</span>
+                    </div>
+                    <div class="rl-sum__cell">
+                      <span class="rl-sum__l">Parcelas passam a ser</span>
+                      <span class="rl-sum__v2">{{ r.monthlyAfter | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}/mês</span>
+                      <span class="rl-sum__s">hoje: {{ r.monthlyBefore | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}/mês</span>
+                      <div class="rl-bar"><div class="rl-bar__fill" [style.width.%]="r.reliefShare * 100"></div></div>
+                    </div>
+                    <div class="rl-sum__cell">
+                      <span class="rl-sum__l">Para quitar {{ r.count === 1 ? 'este' : 'estes ' + r.count }}</span>
+                      <span class="rl-sum__v2">{{ r.payoff | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                      <span class="rl-sum__s">o alívio devolve esse valor em {{ months2text(ceil(r.paybackMonths)) }}</span>
+                    </div>
+                    <div class="rl-sum__cell">
+                      <span class="rl-sum__l">Juros que deixa de pagar</span>
+                      <span class="rl-sum__v2">{{ r.interestAvoided === null ? '—' : (r.interestAvoided | currency:'BRL':'symbol':'1.0-0':'pt-BR') }}</span>
+                      <span class="rl-sum__s">até o fim dos contratos</span>
+                    </div>
+                  </div>
+                } @else {
+                  <p class="rl__empty">Toque em um ou mais empréstimos para somar.</p>
+                }
+              }
+              <small class="rl__foot">Valores para quitar hoje: calculados pelo contrato quando ele tem data da 1ª parcela
+                e total de parcelas; senão, o saldo do cadastro. Confirme o valor de quitação com o banco.</small>
+            </div>
 
               <div class="panel">
                 <div class="atable-head">
@@ -753,6 +822,41 @@ function months2text(n: number): string {
     .mform-contract { background: #f9fafb; border-radius: .5rem; padding: .75rem .875rem .6rem; margin-bottom: .875rem; }
     .mform-contract small { font-size: .72rem; color: #6b7280; }
 
+    /* Simulador de alívio */
+    .rl__head { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: .875rem; }
+    .rl__head h3 { margin: 0 0 .2rem; }
+    .rl__head p { margin: 0; font-size: .82rem; color: #6b7280; }
+    .rl__tools { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+    .rl__tools label { font-size: .78rem; font-weight: 600; color: #374151; }
+    .rl__tools .input--sm { width: 150px; }
+    .rl__note { font-size: .78rem; color: #2e7736; margin: -.4rem 0 .75rem; }
+    .rl__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: .6rem; margin-bottom: 1rem; }
+    .rl-tile { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; text-align: left;
+               background: #fff; border: 1.5px solid #e5e7eb; border-radius: .6rem; padding: .7rem .8rem .65rem; cursor: pointer;
+               transition: border-color .12s, background .12s, box-shadow .12s; font: inherit; }
+    .rl-tile:hover { border-color: #86efac; }
+    .rl-tile--on { border-color: #16a34a; background: #f0fdf4; box-shadow: 0 0 0 3px rgba(22,163,74,.12); }
+    .rl-tile__check { position: absolute; top: .55rem; right: .6rem; width: 1.15rem; height: 1.15rem; border-radius: .3rem;
+                      border: 1.5px solid #d1d5db; font-size: .75rem; line-height: 1rem; text-align: center; color: #fff; font-weight: 800; }
+    .rl-tile--on .rl-tile__check { background: #16a34a; border-color: #16a34a; }
+    .rl-tile__name { font-size: .82rem; font-weight: 600; color: #111; padding-right: 1.5rem; }
+    .rl-tile__pmt { font-size: 1.15rem; font-weight: 800; color: #111; }
+    .rl-tile__pmt small { display: inline; font-size: .7rem; font-weight: 500; color: #6b7280; margin-left: .15rem; }
+    .rl-tile__bal { font-size: .72rem; color: #6b7280; }
+    .rl-tile__ratio { font-size: .68rem; color: #6b7280; margin-top: .2rem; padding: .1rem .4rem; border-radius: 9999px; background: #f3f4f6; }
+    .rl-tile__ratio--top { background: #dcfce7; color: #166534; font-weight: 600; }
+    .rl-sum { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; background: #14532d; color: #fff;
+              border-radius: .6rem; padding: .9rem 1rem; margin-bottom: .6rem; }
+    .rl-sum__main, .rl-sum__cell { display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
+    .rl-sum__l { font-size: .65rem; text-transform: uppercase; letter-spacing: .05em; color: #bbf7d0; }
+    .rl-sum__v { font-size: 1.45rem; font-weight: 800; color: #4ade80; white-space: nowrap; }
+    .rl-sum__v2 { font-size: 1.05rem; font-weight: 700; color: #fff; white-space: nowrap; }
+    .rl-sum__s { font-size: .72rem; color: #d1fae5; }
+    .rl-bar { height: 6px; border-radius: 9999px; background: rgba(255,255,255,.2); overflow: hidden; margin-top: .3rem; }
+    .rl-bar__fill { height: 100%; background: #4ade80; border-radius: 9999px; }
+    .rl__empty { font-size: .85rem; color: #6b7280; text-align: center; padding: .9rem; border: 1px dashed #d1d5db; border-radius: .6rem; margin: 0 0 .6rem; }
+    .rl__foot { font-size: .7rem; color: #9ca3af; }
+
     /* Main */
     .ds-main { background: #f4f6f8; padding: 1.5rem; overflow-y: auto; }
     .welcome { text-align: center; max-width: 540px; margin: 4rem auto; }
@@ -865,6 +969,7 @@ function months2text(n: number): string {
       .sim-results { grid-template-columns: 1fr; }
       .summary-row { flex-direction: column; }
       .ov-stats { grid-template-columns: 1fr; }
+      .rl-sum { grid-template-columns: 1fr 1fr; }
     }
     /* ══ DARK THEME ════════════════════════════════════════════════ */
     :host-context([data-theme="dark"]) .sidebar { background: #161c28 !important; border-color: #232d42 !important; }
@@ -944,6 +1049,15 @@ function months2text(n: number): string {
     :host-context([data-theme="dark"]) .ov-order__focus td { background: rgba(220,38,38,.12) !important; }
     :host-context([data-theme="dark"]) .ov-order tbody tr:hover td { background: #1e2638 !important; }
     :host-context([data-theme="dark"]) .ov-plan { border-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .rl-tile { background: #161c28 !important; border-color: #2a3550 !important; }
+    :host-context([data-theme="dark"]) .rl-tile--on { background: rgba(34,197,94,.10) !important; border-color: #22c55e !important; }
+    :host-context([data-theme="dark"]) .rl-tile__name,
+    :host-context([data-theme="dark"]) .rl-tile__pmt { color: #e2e8f5 !important; }
+    :host-context([data-theme="dark"]) .rl-tile__ratio { background: #1e2638 !important; color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .rl-tile__ratio--top { background: rgba(34,197,94,.15) !important; color: #86efac !important; }
+    :host-context([data-theme="dark"]) .rl__head p,
+    :host-context([data-theme="dark"]) .rl__empty { color: #8393ad !important; border-color: #2a3550 !important; }
+    :host-context([data-theme="dark"]) .rl__tools label { color: #c5cdd9 !important; }
     :host-context([data-theme="dark"]) .ov-stale { background: rgba(59,130,246,.10) !important; border-color: rgba(59,130,246,.3) !important; color: #bfdbfe !important; }
     :host-context([data-theme="dark"]) .mform-contract { background: #1e2638 !important; }
     :host-context([data-theme="dark"]) .mform-contract small { color: #8393ad !important; }
@@ -1051,6 +1165,57 @@ export class DebtStrategyComponent implements OnInit {
   });
 
   focusPlan = computed(() => buildFocusPlan(this.debts(), this.extraPayment()));
+
+  // ── Simulador de alívio ──────────────────────────────────────────────
+  reliefIds    = signal<string[]>([]);
+  reliefBudget = signal(0);
+  reliefNote   = signal('');
+
+  reliefDebts = computed<ReliefDebt[]>(() =>
+    this.debts()
+      .filter(d => d.remaining_balance > 0)
+      .map(d => ({
+        id: d.id, name: d.name,
+        remaining_balance: d.remaining_balance,
+        monthly_payment: d.monthly_payment,
+        remaining_interest: this.remainingInterestOf(d),
+      }))
+      .sort((a, b) => b.monthly_payment - a.monthly_payment));
+
+  relief = computed(() => reliefSummary(this.reliefDebts(), new Set(this.reliefIds())));
+
+  /** Empréstimo que dá mais alívio por real usado na quitação. */
+  bestRatioId = computed(() => {
+    const ds = this.reliefDebts();
+    return ds.length > 1 ? [...ds].sort((a, b) => reliefPer1000(b) - reliefPer1000(a))[0].id : '';
+  });
+
+  isRelief(id: string) { return this.reliefIds().includes(id); }
+  toggleRelief(id: string) {
+    this.reliefNote.set('');
+    this.reliefIds.update(ids => ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]);
+  }
+  per1000(d: ReliefDebt) { return reliefPer1000(d); }
+  ceil(n: number) { return Math.ceil(n); }
+
+  pickBestRelief() {
+    const budget = this.reliefBudget();
+    const ids = bestReliefWithin(this.reliefDebts(), budget);
+    this.reliefIds.set(ids);
+    this.reliefNote.set(ids.length
+      ? 'Selecionei a combinação que mais reduz a parcela mensal sem passar do valor informado.'
+      : 'Nenhum empréstimo cabe nesse valor. O menor para quitar hoje é ' +
+        Math.min(...this.reliefDebts().map(d => d.remaining_balance))
+          .toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) + '.');
+  }
+
+  /** Juros que ainda seriam pagos até o fim, pagando só a parcela. */
+  private remainingInterestOf(d: Debt): number {
+    if (d.balance_calculated && d.system !== 'sac' && d.remaining_months > 0) {
+      return Math.max(0, d.remaining_months * d.monthly_payment - d.remaining_balance);
+    }
+    return calcInterestTotal(d.remaining_balance, d.monthly_rate, d.monthly_payment);
+  }
 
   totals = computed(() => {
     const ds = this.debts().filter(d => d.remaining_balance > 0);

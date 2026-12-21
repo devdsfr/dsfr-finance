@@ -175,3 +175,90 @@ export function suggestedExtra(debts: PlanDebt[]): number {
   const total = debts.reduce((s, d) => s + d.monthly_payment, 0);
   return Math.max(100, Math.round((total * 0.1) / 50) * 50);
 }
+
+// ── Simulador de alívio: quitar alguns empréstimos agora ─────────────────
+
+export interface ReliefDebt {
+  id: string;
+  name: string;
+  /** Valor para quitar hoje. */
+  remaining_balance: number;
+  /** Parcela que deixa de sair todo mês ao quitar. */
+  monthly_payment: number;
+  /** Juros que ainda seriam pagos até o fim; Infinity quando a parcela não cobre os juros. */
+  remaining_interest: number;
+}
+
+export interface ReliefSummary {
+  count: number;
+  /** Quanto é preciso para quitar os selecionados hoje. */
+  payoff: number;
+  /** Quanto a soma das parcelas mensais cai. */
+  relief: number;
+  /** Soma das parcelas de todos os empréstimos, antes e depois de quitar. */
+  monthlyBefore: number;
+  monthlyAfter: number;
+  /** Fração da parcela mensal total que deixa de existir (0 a 1). */
+  reliefShare: number;
+  /** Juros que deixam de ser pagos; null se algum selecionado não tem fim. */
+  interestAvoided: number | null;
+  /** Meses de alívio para "recuperar" o valor usado na quitação. */
+  paybackMonths: number;
+}
+
+/** Alívio mensal a cada R$ 1.000 usados para quitar: parcela ÷ saldo × 1.000. */
+export function reliefPer1000(d: ReliefDebt): number {
+  return d.remaining_balance > 0 ? (d.monthly_payment / d.remaining_balance) * 1000 : 0;
+}
+
+export function reliefSummary(debts: ReliefDebt[], selected: ReadonlySet<string>): ReliefSummary {
+  const active = debts.filter(d => d.remaining_balance > 0.005);
+  const chosen = active.filter(d => selected.has(d.id));
+  const payoff = chosen.reduce((s, d) => s + d.remaining_balance, 0);
+  const relief = chosen.reduce((s, d) => s + d.monthly_payment, 0);
+  const monthlyBefore = active.reduce((s, d) => s + d.monthly_payment, 0);
+  const finite = chosen.every(d => Number.isFinite(d.remaining_interest));
+  return {
+    count: chosen.length,
+    payoff,
+    relief,
+    monthlyBefore,
+    monthlyAfter: monthlyBefore - relief,
+    reliefShare: monthlyBefore > 0 ? relief / monthlyBefore : 0,
+    interestAvoided: finite ? chosen.reduce((s, d) => s + d.remaining_interest, 0) : null,
+    paybackMonths: relief > 0 ? payoff / relief : 0,
+  };
+}
+
+/**
+ * Combinação de empréstimos que mais reduz a parcela mensal sem passar do
+ * valor disponível. Até 20 empréstimos testa todas as combinações (resposta
+ * exata); acima disso, escolhe pelo maior alívio por real. Empate de alívio:
+ * a que usa menos dinheiro.
+ */
+export function bestReliefWithin(debts: ReliefDebt[], budget: number): string[] {
+  const items = debts.filter(d => d.remaining_balance > 0.005 && d.remaining_balance <= budget + 0.005);
+  if (budget <= 0 || items.length === 0) return [];
+
+  if (items.length <= 20) {
+    let best = 0, bestRelief = -1, bestCost = Infinity;
+    for (let mask = 1; mask < 1 << items.length; mask++) {
+      let cost = 0, relief = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (mask & (1 << i)) { cost += items[i].remaining_balance; relief += items[i].monthly_payment; }
+      }
+      if (cost > budget + 0.005) continue;
+      if (relief > bestRelief + 0.005 || (Math.abs(relief - bestRelief) <= 0.005 && cost < bestCost)) {
+        best = mask; bestRelief = relief; bestCost = cost;
+      }
+    }
+    return items.filter((_, i) => best & (1 << i)).map(d => d.id);
+  }
+
+  const ids: string[] = [];
+  let left = budget;
+  for (const d of [...items].sort((a, b) => reliefPer1000(b) - reliefPer1000(a))) {
+    if (d.remaining_balance <= left + 0.005) { ids.push(d.id); left -= d.remaining_balance; }
+  }
+  return ids;
+}
