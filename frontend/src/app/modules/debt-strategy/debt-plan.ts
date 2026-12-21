@@ -51,6 +51,17 @@ export interface FocusPlan {
   focusPlanMonths: number;
   /** Mês de quitação de cada dívida válida seguindo o plano, por id. */
   planPaidOffAt: Record<string, number>;
+  /**
+   * Economia só na dívida em foco: juros dela pagando só a parcela, menos os
+   * juros dela pagando parcela + extra. É o número que responde "quanto eu
+   * economizo nesta dívida".
+   */
+  focusInterestSaved: number;
+  /**
+   * Parte da economia do plano que vem só de reaproveitar as parcelas das
+   * dívidas quitadas (o plano com extra zero). O resto vem do valor extra.
+   */
+  rolloverSaved: number;
 }
 
 const CAP_MONTHS = 600; // trava de segurança: 50 anos
@@ -135,6 +146,10 @@ export function buildFocusPlan(debts: PlanDebt[], extra: number): FocusPlan {
   const focus = order[0] ?? null;
   const base = simulate(order, 0, false);
   const plan = simulate(order, Math.max(0, extra), true);
+  const rolloverOnly = simulate(order, 0, true);
+  const focusSaved = focus
+    ? simulate([focus], 0, false).totalInterest - simulate([focus], Math.max(0, extra), true).totalInterest
+    : 0;
 
   return {
     focus,
@@ -150,6 +165,8 @@ export function buildFocusPlan(debts: PlanDebt[], extra: number): FocusPlan {
     focusBaselineMonths: focus ? base.paidOffAt[focus.id] ?? CAP_MONTHS : 0,
     focusPlanMonths: focus ? plan.paidOffAt[focus.id] ?? CAP_MONTHS : 0,
     planPaidOffAt: plan.paidOffAt,
+    focusInterestSaved: Math.max(0, focusSaved),
+    rolloverSaved: Math.max(0, base.totalInterest - rolloverOnly.totalInterest),
   };
 }
 

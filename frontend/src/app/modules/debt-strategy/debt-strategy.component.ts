@@ -227,22 +227,40 @@ function months2text(n: number): string {
                 @if (extraPayment() > 0) {
                   <div class="ov-stats">
                     <div class="ov-stat ov-stat--main">
-                      <span class="ov-stat__l">Seguindo o plano, você economiza</span>
-                      <span class="ov-stat__v">{{ fp.interestSaved | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
-                      <span class="ov-stat__s">em juros</span>
+                      <span class="ov-stat__l">Nesta dívida você economiza</span>
+                      <span class="ov-stat__v">{{ fp.focusInterestSaved | currency:'BRL':'symbol':'1.2-2':'pt-BR' }}</span>
+                      <span class="ov-stat__s">em juros de {{ f.name }}</span>
                     </div>
                     <div class="ov-stat">
                       <span class="ov-stat__l">{{ f.name }} quitada em</span>
                       <span class="ov-stat__v">{{ dueLabel(fp.focusPlanMonths) }}</span>
                       <span class="ov-stat__s">em vez de {{ dueLabel(fp.focusBaselineMonths) }}
-                        ({{ months2text(fp.focusBaselineMonths - fp.focusPlanMonths) }} antes)</span>
-                    </div>
-                    <div class="ov-stat">
-                      <span class="ov-stat__l">Sem nenhuma dívida em</span>
-                      <span class="ov-stat__v">{{ dueLabel(fp.planMonths) }}</span>
-                      <span class="ov-stat__s">em vez de {{ dueLabel(fp.baselineMonths) }}</span>
+                        @if (fp.focusBaselineMonths > fp.focusPlanMonths) {
+                          ({{ months2text(fp.focusBaselineMonths - fp.focusPlanMonths) }} antes)
+                        }</span>
                     </div>
                   </div>
+
+                  @if (fp.order.length > 1) {
+                    <div class="ov-plan">
+                      <div class="ov-plan__head">
+                        <span>Seguindo o plano com todas as {{ fp.order.length }} dívidas</span>
+                        <strong>{{ fp.interestSaved | currency:'BRL':'symbol':'1.0-0':'pt-BR' }} a menos de juros</strong>
+                      </div>
+                      <ul class="ov-plan__parts">
+                        <li><span>Do valor extra de {{ extraPayment() | currency:'BRL':'symbol':'1.0-0':'pt-BR' }} por mês</span>
+                            <span>{{ fp.interestSaved - fp.rolloverSaved | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</span></li>
+                        <li><span>De levar a parcela de cada dívida quitada para a próxima</span>
+                            <span>{{ fp.rolloverSaved | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}</span></li>
+                      </ul>
+                      <p class="ov-plan__end">
+                        Sem nenhuma dívida em <strong>{{ dueLabel(fp.planMonths) }}</strong>,
+                        em vez de {{ dueLabel(fp.baselineMonths) }} pagando só as parcelas
+                        ({{ fp.baselineInterest | currency:'BRL':'symbol':'1.0-0':'pt-BR' }} de juros →
+                        {{ fp.planInterest | currency:'BRL':'symbol':'1.0-0':'pt-BR' }}).
+                      </p>
+                    </div>
+                  }
                   <p class="ov-how">
                     <strong>Como fazer:</strong> mantenha as parcelas de todas as dívidas e coloque
                     {{ extraPayment() | currency:'BRL':'symbol':'1.2-2':'pt-BR' }} a mais por mês em
@@ -648,7 +666,14 @@ function months2text(n: number): string {
     .ov-extra { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin-bottom: 1rem; }
     .ov-extra label { font-size: .85rem; font-weight: 600; color: #374151; }
     .input--md { max-width: 180px; }
-    .ov-stats { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: .875rem; margin-bottom: 1rem; }
+    .ov-stats { display: grid; grid-template-columns: 1fr 1fr; gap: .875rem; margin-bottom: 1rem; }
+    .ov-plan { border: 1px solid #e5e7eb; border-radius: .5rem; padding: .875rem 1rem; margin-bottom: 1rem; }
+    .ov-plan__head { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; font-size: .85rem; color: #374151; margin-bottom: .5rem; }
+    .ov-plan__head strong { color: #16a34a; }
+    .ov-plan__parts { list-style: none; margin: 0 0 .5rem; padding: 0; }
+    .ov-plan__parts li { display: flex; justify-content: space-between; gap: 1rem; font-size: .8rem; color: #6b7280; padding: .2rem 0; border-top: 1px dashed #f0f0f0; }
+    .ov-plan__parts li span:last-child { font-weight: 600; color: #374151; white-space: nowrap; }
+    .ov-plan__end { margin: 0; font-size: .78rem; color: #6b7280; }
     .ov-stat { display: flex; flex-direction: column; gap: .15rem; padding: .9rem 1rem; border-radius: .5rem; background: #f9fafb; }
     .ov-stat--main { background: #f0fdf4; border: 1px solid #bbf7d0; }
     .ov-stat__l { font-size: .7rem; color: #6b7280; text-transform: uppercase; letter-spacing: .04em; }
@@ -861,6 +886,12 @@ function months2text(n: number): string {
     :host-context([data-theme="dark"]) .ov-issue { background: rgba(245,158,11,.08) !important; border-color: rgba(245,158,11,.3) !important; }
     :host-context([data-theme="dark"]) .ov-order__focus td { background: rgba(220,38,38,.12) !important; }
     :host-context([data-theme="dark"]) .ov-order tbody tr:hover td { background: #1e2638 !important; }
+    :host-context([data-theme="dark"]) .ov-plan { border-color: #232d42 !important; }
+    :host-context([data-theme="dark"]) .ov-plan__head,
+    :host-context([data-theme="dark"]) .ov-plan__parts li span:last-child { color: #c5cdd9 !important; }
+    :host-context([data-theme="dark"]) .ov-plan__parts li { border-top-color: #232d42 !important; color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .ov-plan__end { color: #8393ad !important; }
+    :host-context([data-theme="dark"]) .ov-plan__head strong { color: #4ade80 !important; }
   `]
 })
 export class DebtStrategyComponent implements OnInit {
