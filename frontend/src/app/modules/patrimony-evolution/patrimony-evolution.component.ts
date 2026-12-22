@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/services/api.service';
 import { ToastService } from '../../core/services/toast.service';
 import { AssetsComponent } from './assets.component';
+import { ConsortiumComponent } from './consortium.component';
 import { DismissOnBackdropDirective } from '../../shared/directives/dismiss-on-backdrop.directive';
 import { BlankZeroDirective } from '../../shared/directives/blank-zero.directive';
 
@@ -37,7 +38,7 @@ const EMPTY = (wallet = 'Principal'): Snapshot => ({
 @Component({
   selector: 'app-patrimony-evolution',
   standalone: true,
-  imports: [CommonModule, FormsModule, AssetsComponent, DismissOnBackdropDirective, BlankZeroDirective],
+  imports: [CommonModule, FormsModule, AssetsComponent, ConsortiumComponent, DismissOnBackdropDirective, BlankZeroDirective],
   template: `
 <div class="page">
   <div class="page-header">
@@ -58,10 +59,17 @@ const EMPTY = (wallet = 'Principal'): Snapshot => ({
     <button class="main-tab" [class.active]="tab() === 'assets'" (click)="tab.set('assets')">
       🏞️ Bens &amp; Propriedades
     </button>
+    <button class="main-tab" [class.active]="tab() === 'consortium'" (click)="tab.set('consortium')">
+      🎟️ Consórcios
+    </button>
   </div>
 
   @if (tab() === 'assets') {
     <app-assets />
+  }
+
+  @if (tab() === 'consortium') {
+    <app-consortium />
   }
 
   @if (tab() === 'investments') {
@@ -555,7 +563,7 @@ export class PatrimonyEvolutionComponent implements OnInit {
   saving   = signal(false);
   showForm = signal(false);
   /** Aba principal: investimentos financeiros ou bens físicos. */
-  tab = signal<'investments' | 'assets'>('investments');
+  tab = signal<'investments' | 'assets' | 'consortium'>('investments');
 
   snapshots = signal<Snapshot[]>([]);
   activeWallet = signal<string>('__all__');

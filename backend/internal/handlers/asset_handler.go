@@ -14,6 +14,32 @@ type AssetHandler struct{ db *sql.DB }
 
 func NewAssetHandler(db *sql.DB) *AssetHandler { return &AssetHandler{db: db} }
 
+// ConsortiumDetails são os dados opcionais que a aba Consórcios usa para
+// simular custo, lance e contemplação (migration 025). Percentuais em %:
+// 18 = 18% da carta.
+type ConsortiumDetails struct {
+	AdminFeePct       float64 `json:"admin_fee_pct"`
+	ReserveFundPct    float64 `json:"reserve_fund_pct"`
+	AdjustmentIndex   string  `json:"adjustment_index"`
+	AdjustmentRatePct float64 `json:"adjustment_rate_pct"`
+	GroupCode         string  `json:"group_code"`
+	QuotaCode         string  `json:"quota_code"`
+	GroupSize         int     `json:"group_size"`
+	AvgWinningBidPct  float64 `json:"avg_winning_bid_pct"`
+	MaxEmbeddedBidPct float64 `json:"max_embedded_bid_pct"`
+}
+
+// valid recusa valores impossíveis antes de gravar.
+func (d ConsortiumDetails) valid() bool {
+	pcts := []float64{d.AdminFeePct, d.ReserveFundPct, d.AvgWinningBidPct, d.MaxEmbeddedBidPct}
+	for _, p := range pcts {
+		if p < 0 || p > 100 {
+			return false
+		}
+	}
+	return d.GroupSize >= 0 && d.AdjustmentRatePct > -50 && d.AdjustmentRatePct < 100
+}
+
 type Asset struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
@@ -39,6 +65,7 @@ type Asset struct {
 	CreditLetterValue float64 `json:"credit_letter_value"`
 	IsAwarded         bool    `json:"is_awarded"`
 	AwardedDate       *string `json:"awarded_date"`
+	ConsortiumDetails
 
 	Notes string `json:"notes"`
 
@@ -63,6 +90,8 @@ func (h *AssetHandler) List(c *gin.Context) {
 		       a.is_financed, a.down_payment, a.installment_count, a.installment_value,
 		       TO_CHAR(a.first_due_date,'YYYY-MM-DD'), a.seller, a.notes,
 		       a.credit_letter_value, a.is_awarded, TO_CHAR(a.awarded_date,'YYYY-MM-DD'),
+		       a.admin_fee_pct, a.reserve_fund_pct, a.adjustment_index, a.adjustment_rate_pct,
+		       a.group_code, a.quota_code, a.group_size, a.avg_winning_bid_pct, a.max_embedded_bid_pct,
 		       -- progresso vem das parcelas efetivamente pagas
 		       COALESCE(p.paid_count,0), COALESCE(p.paid_value,0),
 		       TO_CHAR(p.next_due,'YYYY-MM-DD')
@@ -92,6 +121,8 @@ func (h *AssetHandler) List(c *gin.Context) {
 			&a.IsFinanced, &a.DownPayment, &a.InstallmentCount, &a.InstallmentValue,
 			&firstDue, &a.Seller, &a.Notes,
 			&a.CreditLetterValue, &a.IsAwarded, &awardedDate,
+			&a.AdminFeePct, &a.ReserveFundPct, &a.AdjustmentIndex, &a.AdjustmentRatePct,
+			&a.GroupCode, &a.QuotaCode, &a.GroupSize, &a.AvgWinningBidPct, &a.MaxEmbeddedBidPct,
 			&a.PaidCount, &a.PaidValue, &nextDue); err != nil {
 			continue
 		}
@@ -176,6 +207,7 @@ type assetInput struct {
 	CreditLetterValue float64 `json:"credit_letter_value"`
 	IsAwarded         bool    `json:"is_awarded"`
 	AwardedDate       *string `json:"awarded_date"`
+	ConsortiumDetails
 
 	Notes string `json:"notes"`
 	/** Quando true, gera as parcelas como contas a pagar. */
@@ -189,6 +221,10 @@ func (h *AssetHandler) Create(c *gin.Context) {
 	var in assetInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if !in.ConsortiumDetails.valid() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "percentuais do consórcio inválidos"})
 		return
 	}
 	if in.Type == "" { in.Type = "lote" }
@@ -230,14 +266,19 @@ func (h *AssetHandler) Create(c *gin.Context) {
 		   purchase_date, city, state, address, area, area_unit,
 		   is_financed, down_payment, installment_count, installment_value,
 		   first_due_date, seller, installment_group_id, notes,
-		   credit_letter_value, is_awarded, awarded_date, created_at, updated_at)
+		   credit_letter_value, is_awarded, awarded_date,
+		   admin_fee_pct, reserve_fund_pct, adjustment_index, adjustment_rate_pct,
+		   group_code, quota_code, group_size, avg_winning_bid_pct, max_embedded_bid_pct,
+		   created_at, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-		        $22,$23,$24,NOW(),NOW())`,
+		        $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,NOW(),NOW())`,
 		assetID, wsID, in.Name, in.Type, in.WalletName, in.PurchaseValue, in.MarketValue,
 		nullDate(in.PurchaseDate), in.City, in.State, in.Address, in.Area, in.AreaUnit,
 		in.IsFinanced, in.DownPayment, in.InstallmentCount, in.InstallmentValue,
 		nullDate(in.FirstDueDate), in.Seller, groupID, in.Notes,
-		in.CreditLetterValue, in.IsAwarded, nullDate(in.AwardedDate))
+		in.CreditLetterValue, in.IsAwarded, nullDate(in.AwardedDate),
+		in.AdminFeePct, in.ReserveFundPct, in.AdjustmentIndex, in.AdjustmentRatePct,
+		in.GroupCode, in.QuotaCode, in.GroupSize, in.AvgWinningBidPct, in.MaxEmbeddedBidPct)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -334,20 +375,33 @@ func (h *AssetHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if !in.ConsortiumDetails.valid() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "percentuais do consórcio inválidos"})
+		return
+	}
 
-	_, err := h.db.ExecContext(c, `
+	res, err := h.db.ExecContext(c, `
 		UPDATE assets SET
 		  name=$1, type=$2, wallet_name=$3, purchase_value=$4, market_value=$5,
 		  purchase_date=$6, city=$7, state=$8, address=$9, area=$10, area_unit=$11,
 		  seller=$12, notes=$13,
-		  credit_letter_value=$14, is_awarded=$15, awarded_date=$16, updated_at=NOW()
+		  credit_letter_value=$14, is_awarded=$15, awarded_date=$16,
+		  admin_fee_pct=$19, reserve_fund_pct=$20, adjustment_index=$21, adjustment_rate_pct=$22,
+		  group_code=$23, quota_code=$24, group_size=$25, avg_winning_bid_pct=$26, max_embedded_bid_pct=$27,
+		  updated_at=NOW()
 		WHERE id=$17 AND workspace_id=$18`,
 		in.Name, in.Type, in.WalletName, in.PurchaseValue, in.MarketValue,
 		nullDate(in.PurchaseDate), in.City, in.State, in.Address, in.Area, in.AreaUnit,
 		in.Seller, in.Notes,
-		in.CreditLetterValue, in.IsAwarded, nullDate(in.AwardedDate), id, wsID)
+		in.CreditLetterValue, in.IsAwarded, nullDate(in.AwardedDate), id, wsID,
+		in.AdminFeePct, in.ReserveFundPct, in.AdjustmentIndex, in.AdjustmentRatePct,
+		in.GroupCode, in.QuotaCode, in.GroupSize, in.AvgWinningBidPct, in.MaxEmbeddedBidPct)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "bem não encontrado"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
