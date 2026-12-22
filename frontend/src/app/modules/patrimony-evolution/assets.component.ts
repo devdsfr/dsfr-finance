@@ -39,6 +39,9 @@ interface Asset {
   credit_letter_value: number;
   is_awarded: boolean;
   awarded_date?: string;
+  adjustment_index?: string;
+  adjustment_rate_pct?: number;
+  last_letter_adjustment?: string | null;
 }
 
 const TYPES = [
@@ -71,10 +74,11 @@ const emptyForm = () => ({
   awarded_date: '',
 });
 
+import { LetterAdjustmentComponent, adjustmentDue } from './letter-adjustment.component';
 @Component({
   selector: 'app-assets',
   standalone: true,
-  imports: [CommonModule, FormsModule, AppCurrencyPipe, DismissOnBackdropDirective, BlankZeroDirective],
+  imports: [CommonModule, FormsModule, AppCurrencyPipe, DismissOnBackdropDirective, BlankZeroDirective, LetterAdjustmentComponent],
   template: `
 <div class="assets">
 
@@ -150,6 +154,9 @@ const emptyForm = () => ({
               </span>
             </div>
           </div>
+          @if (isAdjustmentDue(a)) {
+            <button class="adj-due" (click)="adjustFor.set(a)">📈 Reajuste anual da carta pendente — atualizar</button>
+          }
         } @else {
           <div class="values">
             <div class="val">
@@ -198,6 +205,8 @@ const emptyForm = () => ({
         <div class="card__actions">
           @if (a.type !== 'consorcio') {
             <button class="link-btn" (click)="openValuation(a)">Atualizar valor</button>
+          } @else {
+            <button class="link-btn" (click)="adjustFor.set(a)">Reajustar carta</button>
           }
           @if (a.is_financed) {
             <button class="link-btn" (click)="toggleInstallments(a)">
@@ -378,7 +387,11 @@ const emptyForm = () => ({
 }
 
 <!-- ── Confirmar exclusão ── -->
-@if (confirmDelete(); as a) {
+@if (adjustFor(); as af) {
+      <app-letter-adjustment [c]="af" (closed)="adjustFor.set(null)" (saved)="adjustFor.set(null); load()" />
+    }
+
+    @if (confirmDelete(); as a) {
   <div class="overlay" appDismissOnBackdrop (backdropDismiss)="confirmDelete.set(null)">
     <div class="modal modal--sm">
       <h2>Excluir propriedade</h2>
@@ -437,6 +450,9 @@ const emptyForm = () => ({
     .inst__row--paid { opacity: .55; }
     .inst__status { text-align: right; }
 
+    .adj-due { display: block; width: 100%; text-align: left; margin: .2rem 0 .6rem; background: #fef3c7; color: #92400e;
+      border: 1px solid #fde68a; border-radius: .4rem; padding: .4rem .6rem; font-size: .75rem; font-weight: 600; cursor: pointer; }
+    :host-context([data-theme="dark"]) .adj-due { background: rgba(245,158,11,.12) !important; border-color: rgba(245,158,11,.35) !important; color: #fcd34d !important; }
     .empty { text-align: center; padding: 2.5rem 1rem; }
     .empty__icon { font-size: 2.2rem; display: block; margin-bottom: .5rem; }
     .empty p { margin: .2rem 0; color: #111; font-size: .9rem; }
@@ -512,6 +528,7 @@ export class AssetsComponent implements OnInit {
   formOpen         = signal(false);
   confirmDelete    = signal<Asset | null>(null);
   valuationFor     = signal<Asset | null>(null);
+  adjustFor        = signal<Asset | null>(null);
   openInstallments = signal<string | null>(null);
   installments     = signal<any[]>([]);
 
@@ -531,6 +548,8 @@ export class AssetsComponent implements OnInit {
     this.api.get<any>('/assets').pipe(catchError(() => of({ data: [] })))
       .subscribe(r => { this.list.set(r.data ?? []); this.loading.set(false); });
   }
+
+  isAdjustmentDue(a: Asset): boolean { return a.type === 'consorcio' && adjustmentDue(a as any); }
 
   /** Consórcio tem regras próprias: não há bem até a contemplação. */
   isConsorcio(): boolean { return this.form.type === 'consorcio'; }

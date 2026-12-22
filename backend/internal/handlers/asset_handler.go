@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"math"
 	"net/http"
 	"time"
 
@@ -73,6 +74,8 @@ type Asset struct {
 	PaidCount     int     `json:"paid_count"`
 	PaidValue     float64 `json:"paid_value"`
 	RemainingValue float64 `json:"remaining_value"`
+	// Data do último reajuste da carta (consórcio), quando houver.
+	LastLetterAdjustment *string `json:"last_letter_adjustment"`
 	ProgressPct   float64 `json:"progress_pct"`
 	NextDueDate   *string `json:"next_due_date"`
 	Appreciation  float64 `json:"appreciation"`     // market - purchase
@@ -94,12 +97,16 @@ func (h *AssetHandler) List(c *gin.Context) {
 		       a.group_code, a.quota_code, a.group_size, a.avg_winning_bid_pct, a.max_embedded_bid_pct,
 		       -- progresso vem das parcelas efetivamente pagas
 		       COALESCE(p.paid_count,0), COALESCE(p.paid_value,0),
-		       TO_CHAR(p.next_due,'YYYY-MM-DD')
+		       TO_CHAR(p.next_due,'YYYY-MM-DD'),
+		       COALESCE(p.open_count,0), COALESCE(p.open_value,0),
+		       (SELECT TO_CHAR(MAX(la.date),'YYYY-MM-DD') FROM asset_letter_adjustments la WHERE la.asset_id = a.id)
 		FROM assets a
 		LEFT JOIN LATERAL (
 		  SELECT COUNT(*) FILTER (WHERE t.paid) AS paid_count,
 		         COALESCE(SUM(t.amount) FILTER (WHERE t.paid),0) AS paid_value,
-		         MIN(t.date) FILTER (WHERE NOT t.paid) AS next_due
+		         MIN(t.date) FILTER (WHERE NOT t.paid) AS next_due,
+		         COUNT(*) FILTER (WHERE NOT t.paid) AS open_count,
+		         COALESCE(SUM(t.amount) FILTER (WHERE NOT t.paid),0) AS open_value
 		  FROM transactions t
 		  WHERE t.asset_id = a.id
 		) p ON TRUE
@@ -114,7 +121,9 @@ func (h *AssetHandler) List(c *gin.Context) {
 	list := []Asset{}
 	for rows.Next() {
 		var a Asset
-		var purchaseDate, firstDue, nextDue, awardedDate sql.NullString
+		var purchaseDate, firstDue, nextDue, awardedDate, lastAdj sql.NullString
+		var openCount int
+		var openValue float64
 		if err := rows.Scan(&a.ID, &a.Name, &a.Type, &a.WalletName,
 			&a.PurchaseValue, &a.MarketValue, &purchaseDate,
 			&a.City, &a.State, &a.Address, &a.Area, &a.AreaUnit,
@@ -123,9 +132,10 @@ func (h *AssetHandler) List(c *gin.Context) {
 			&a.CreditLetterValue, &a.IsAwarded, &awardedDate,
 			&a.AdminFeePct, &a.ReserveFundPct, &a.AdjustmentIndex, &a.AdjustmentRatePct,
 			&a.GroupCode, &a.QuotaCode, &a.GroupSize, &a.AvgWinningBidPct, &a.MaxEmbeddedBidPct,
-			&a.PaidCount, &a.PaidValue, &nextDue); err != nil {
+			&a.PaidCount, &a.PaidValue, &nextDue, &openCount, &openValue, &lastAdj); err != nil {
 			continue
 		}
+		if lastAdj.Valid { a.LastLetterAdjustment = &lastAdj.String }
 		if purchaseDate.Valid { a.PurchaseDate = &purchaseDate.String }
 		if firstDue.Valid     { a.FirstDueDate = &firstDue.String }
 		if nextDue.Valid      { a.NextDueDate = &nextDue.String }
@@ -135,8 +145,13 @@ func (h *AssetHandler) List(c *gin.Context) {
 		a.PaidValue += a.DownPayment
 
 		if a.Type == "consorcio" {
-			// Total do plano = tudo que será desembolsado até o fim.
+			// Total do plano = tudo que será desembolsado até o fim. Com as
+			// parcelas geradas, vale a soma real delas: depois de um reajuste
+			// as parcelas em aberto já não têm o valor original.
 			total := a.InstallmentValue * float64(a.InstallmentCount)
+			if openCount+a.PaidCount > 0 {
+				total = a.PaidValue + openValue
+			}
 			if total <= 0 {
 				total = a.CreditLetterValue
 			}
@@ -447,6 +462,155 @@ func (h *AssetHandler) AddValuation(c *gin.Context) {
 		`UPDATE assets SET market_value=$1, updated_at=NOW() WHERE id=$2`, in.Value, id)
 
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// AdjustLetter aplica o reajuste anual do consórcio: corrige a carta e/ou a
+// parcela pelo mesmo fator e as parcelas ainda não pagas com vencimento a
+// partir da data do reajuste. Tudo numa transação, com histórico.
+//
+// POST /assets/:id/letter-adjustment
+// { date, pct | new_letter_value, adjust_letter, adjust_installments, note }
+func (h *AssetHandler) AdjustLetter(c *gin.Context) {
+	wsID := middleware.GetWorkspaceID(c)
+	id := c.Param("id")
+
+	var in struct {
+		Date               string  `json:"date"`
+		Pct                float64 `json:"pct"`
+		NewLetterValue     float64 `json:"new_letter_value"`
+		AdjustLetter       bool    `json:"adjust_letter"`
+		AdjustInstallments bool    `json:"adjust_installments"`
+		Note               string  `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if in.Date == "" {
+		in.Date = time.Now().Format("2006-01-02")
+	}
+	if _, err := time.Parse("2006-01-02", in.Date); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "data inválida (AAAA-MM-DD)"})
+		return
+	}
+	if !in.AdjustLetter && !in.AdjustInstallments {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "escolha reajustar a carta, as parcelas ou as duas"})
+		return
+	}
+
+	tx, err := h.db.BeginTx(c, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	var typ string
+	var letter, installment float64
+	err = tx.QueryRowContext(c,
+		`SELECT type, credit_letter_value, installment_value FROM assets
+		  WHERE id=$1 AND workspace_id=$2 FOR UPDATE`, id, wsID).Scan(&typ, &letter, &installment)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusNotFound, gin.H{"error": "consórcio não encontrado"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if typ != "consorcio" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reajuste de carta só vale para consórcio"})
+		return
+	}
+
+	// Fator: pelo novo valor da carta, quando informado; senão pelo percentual.
+	factor := 1 + in.Pct/100
+	if in.NewLetterValue > 0 {
+		if letter <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "carta atual sem valor: informe o percentual"})
+			return
+		}
+		factor = in.NewLetterValue / letter
+	}
+	if factor <= 0.5 || factor >= 2 || factor == 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reajuste fora do esperado (entre -50% e +100%, diferente de zero)"})
+		return
+	}
+	round2 := func(v float64) float64 { return math.Round(v*100) / 100 }
+
+	newLetter, newInstallment := letter, installment
+	if in.AdjustLetter {
+		newLetter = round2(letter * factor)
+		if in.NewLetterValue > 0 {
+			newLetter = round2(in.NewLetterValue)
+		}
+	}
+	adjusted := int64(0)
+	if in.AdjustInstallments {
+		newInstallment = round2(installment * factor)
+		res, err := tx.ExecContext(c, `
+			UPDATE transactions SET amount = ROUND(amount * $1::numeric, 2), updated_at = NOW()
+			 WHERE asset_id = $2 AND workspace_id = $3 AND paid = FALSE AND date >= $4`,
+			factor, id, wsID, in.Date)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		adjusted, _ = res.RowsAffected()
+	}
+
+	if _, err := tx.ExecContext(c,
+		`UPDATE assets SET credit_letter_value=$1, installment_value=$2, updated_at=NOW()
+		  WHERE id=$3 AND workspace_id=$4`, newLetter, newInstallment, id, wsID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if _, err := tx.ExecContext(c, `
+		INSERT INTO asset_letter_adjustments
+		  (asset_id, date, pct, letter_before, letter_after, installment_before, installment_after,
+		   installments_adjusted, note)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		id, in.Date, round2((factor-1)*100*100)/100, letter, newLetter, installment, newInstallment,
+		adjusted, in.Note); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"letter_value": newLetter, "installment_value": newInstallment,
+		"installments_adjusted": adjusted, "pct": (factor - 1) * 100,
+	})
+}
+
+// GET /assets/:id/letter-adjustments — histórico de reajustes, mais recente primeiro.
+func (h *AssetHandler) LetterAdjustments(c *gin.Context) {
+	rows, err := h.db.QueryContext(c, `
+		SELECT TO_CHAR(la.date,'YYYY-MM-DD'), la.pct, la.letter_before, la.letter_after,
+		       la.installment_before, la.installment_after, la.installments_adjusted, la.note
+		  FROM asset_letter_adjustments la
+		  JOIN assets a ON a.id = la.asset_id
+		 WHERE la.asset_id = $1 AND a.workspace_id = $2
+		 ORDER BY la.date DESC, la.created_at DESC`, c.Param("id"), middleware.GetWorkspaceID(c))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	out := []gin.H{}
+	for rows.Next() {
+		var date, note string
+		var pct, lb, la, ib, ia float64
+		var n int
+		if err := rows.Scan(&date, &pct, &lb, &la, &ib, &ia, &n, &note); err != nil {
+			continue
+		}
+		out = append(out, gin.H{"date": date, "pct": pct, "letter_before": lb, "letter_after": la,
+			"installment_before": ib, "installment_after": ia, "installments_adjusted": n, "note": note})
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
 // GET /assets/:id/valuations

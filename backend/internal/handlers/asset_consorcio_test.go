@@ -1,6 +1,7 @@
 package handlers_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -84,5 +85,125 @@ func TestAsset_ConsorcioValidacao(t *testing.T) {
 	id := listAssets(t, w, h)[0]["id"].(string)
 	if code := doJSON(t, other, http.MethodPut, "/assets/:id", "/assets/"+id, h.Update, consorcioBody()); code != http.StatusNotFound {
 		t.Errorf("editou consórcio de outro espaço: %d", code)
+	}
+}
+
+func letterAdjust(t *testing.T, w ws, h *handlers.AssetHandler, id string, body map[string]interface{}) (int, map[string]interface{}) {
+	t.Helper()
+	buf, _ := json.Marshal(body)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/assets/"+id+"/letter-adjustment", bytes.NewReader(buf))
+	req.Header.Set("Content-Type", "application/json")
+	router(w, http.MethodPost, "/assets/:id/letter-adjustment", h.AdjustLetter).ServeHTTP(rec, req)
+	var out map[string]interface{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// Reajuste de 6%: carta e parcela sobem, só as parcelas em aberto a partir
+// da data mudam, o "falta pagar" acompanha e o histórico fica gravado.
+func TestAsset_ReajusteDaCarta(t *testing.T) {
+	db := openDB(t)
+	w := newWorkspace(t, db, "AC4")
+	h := handlers.NewAssetHandler(db)
+	body := consorcioBody()
+	body["installment_count"], body["installment_value"], body["first_due_date"] = 12, 1000.0, "2026-01-10"
+	post(t, router(w, http.MethodPost, "/assets", h.Create), "/assets", body)
+	id := listAssets(t, w, h)[0]["id"].(string)
+	// Paga as 3 primeiras.
+	if _, err := db.Exec(`UPDATE transactions SET paid=true WHERE asset_id=$1 AND installment_number <= 3`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := letterAdjust(t, w, h, id, map[string]interface{}{
+		"date": "2026-06-01", "pct": 6.0, "adjust_letter": true, "adjust_installments": true, "note": "INCC 2026"})
+	if code != http.StatusOK {
+		t.Fatalf("reajuste: %d %v", code, out)
+	}
+	// Parcelas 1-5 vencem antes de 01/06 (jan-mai): 3 pagas + 2 em aberto antigas. Reajustadas: jun-dez = 7.
+	if out["installments_adjusted"].(float64) != 7 || out["letter_value"].(float64) != 318000 || out["installment_value"].(float64) != 1060 {
+		t.Errorf("resultado: %v", out)
+	}
+	var paidSum, openOld, openNew float64
+	db.QueryRow(`SELECT COALESCE(SUM(amount),0) FROM transactions WHERE asset_id=$1 AND paid`, id).Scan(&paidSum)
+	db.QueryRow(`SELECT COALESCE(SUM(amount),0) FROM transactions WHERE asset_id=$1 AND NOT paid AND date < '2026-06-01'`, id).Scan(&openOld)
+	db.QueryRow(`SELECT COALESCE(SUM(amount),0) FROM transactions WHERE asset_id=$1 AND NOT paid AND date >= '2026-06-01'`, id).Scan(&openNew)
+	if paidSum != 3000 || openOld != 2000 || openNew != 7420 {
+		t.Errorf("parcelas: pagas=%v abertas antigas=%v reajustadas=%v (esperado 3000, 2000, 7420)", paidSum, openOld, openNew)
+	}
+	a := listAssets(t, w, h)[0]
+	if a["remaining_value"].(float64) != 9420 || a["credit_letter_value"].(float64) != 318000 || a["last_letter_adjustment"] != "2026-06-01" {
+		t.Errorf("listagem: falta=%v carta=%v último=%v", a["remaining_value"], a["credit_letter_value"], a["last_letter_adjustment"])
+	}
+
+	rec := httptest.NewRecorder()
+	router(w, http.MethodGet, "/assets/:id/letter-adjustments", h.LetterAdjustments).
+		ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/"+id+"/letter-adjustments", nil))
+	var hist struct{ Data []map[string]interface{} }
+	json.Unmarshal(rec.Body.Bytes(), &hist)
+	if len(hist.Data) != 1 || hist.Data[0]["pct"].(float64) != 6 || hist.Data[0]["letter_before"].(float64) != 300000 || hist.Data[0]["note"] != "INCC 2026" {
+		t.Errorf("histórico: %v", hist.Data)
+	}
+}
+
+// Pelo novo valor da carta informado pela administradora; contemplado
+// reajusta só as parcelas.
+func TestAsset_ReajustePorValorESoParcelas(t *testing.T) {
+	db := openDB(t)
+	w := newWorkspace(t, db, "AC5")
+	h := handlers.NewAssetHandler(db)
+	post(t, router(w, http.MethodPost, "/assets", h.Create), "/assets", consorcioBody())
+	id := listAssets(t, w, h)[0]["id"].(string)
+
+	code, out := letterAdjust(t, w, h, id, map[string]interface{}{
+		"date": "2026-01-01", "new_letter_value": 315000.0, "adjust_letter": true, "adjust_installments": false})
+	if code != http.StatusOK || out["letter_value"].(float64) != 315000 || out["installment_value"].(float64) != 1800 || out["installments_adjusted"].(float64) != 0 {
+		t.Errorf("por valor: %d %v", code, out)
+	}
+	code, out = letterAdjust(t, w, h, id, map[string]interface{}{
+		"date": "2026-01-01", "pct": 5.0, "adjust_letter": false, "adjust_installments": true})
+	if code != http.StatusOK || out["letter_value"].(float64) != 315000 || out["installment_value"].(float64) != 1890 {
+		t.Errorf("só parcelas: %d %v", code, out)
+	}
+}
+
+func TestAsset_ReajusteValidacoes(t *testing.T) {
+	db := openDB(t)
+	w := newWorkspace(t, db, "AC6")
+	other := newWorkspace(t, db, "AC7")
+	h := handlers.NewAssetHandler(db)
+	post(t, router(w, http.MethodPost, "/assets", h.Create), "/assets", consorcioBody())
+	lote := map[string]interface{}{"name": "Lote", "type": "lote", "purchase_value": 1000.0}
+	post(t, router(w, http.MethodPost, "/assets", h.Create), "/assets", lote)
+	var consId, loteId string
+	for _, a := range listAssets(t, w, h) {
+		if a["type"] == "consorcio" {
+			consId = a["id"].(string)
+		} else {
+			loteId = a["id"].(string)
+		}
+	}
+	ok := map[string]interface{}{"date": "2026-01-01", "pct": 5.0, "adjust_letter": true, "adjust_installments": true}
+	cases := []struct {
+		name string
+		w    ws
+		id   string
+		body map[string]interface{}
+		want int
+	}{
+		{"outro espaço", other, consId, ok, http.StatusNotFound},
+		{"não é consórcio", w, loteId, ok, http.StatusBadRequest},
+		{"zero", w, consId, map[string]interface{}{"pct": 0.0, "adjust_letter": true}, http.StatusBadRequest},
+		{"absurdo", w, consId, map[string]interface{}{"pct": 250.0, "adjust_letter": true}, http.StatusBadRequest},
+		{"nada marcado", w, consId, map[string]interface{}{"pct": 5.0}, http.StatusBadRequest},
+		{"data inválida", w, consId, map[string]interface{}{"date": "01/01/2026", "pct": 5.0, "adjust_letter": true}, http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		if code, _ := letterAdjust(t, c.w, h, c.id, c.body); code != c.want {
+			t.Errorf("%s: %d, esperado %d", c.name, code, c.want)
+		}
+	}
+	if a := listAssets(t, w, h); a[0]["credit_letter_value"] != 300000.0 && a[1]["credit_letter_value"] != 300000.0 {
+		t.Error("carta mudou com requisição inválida")
 	}
 }

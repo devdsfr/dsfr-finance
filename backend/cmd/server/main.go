@@ -228,6 +228,8 @@ func main() {
 		auth.GET("/assets/:id/installments", assetH.Installments)
 		auth.GET("/assets/:id/valuations", assetH.Valuations)
 		auth.POST("/assets/:id/valuation", assetH.AddValuation)
+		auth.POST("/assets/:id/letter-adjustment", assetH.AdjustLetter)
+		auth.GET("/assets/:id/letter-adjustments", assetH.LetterAdjustments)
 
 		// WhatsApp — pareamento do número
 		auth.GET("/whatsapp/link", whatsappH.GetLink)

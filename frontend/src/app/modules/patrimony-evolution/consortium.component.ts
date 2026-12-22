@@ -7,6 +7,7 @@ import { ToastService } from '../../core/services/toast.service';
 import { DismissOnBackdropDirective } from '../../shared/directives/dismiss-on-backdrop.directive';
 import { BlankZeroDirective } from '../../shared/directives/blank-zero.directive';
 import { MoneyMaskDirective } from '../../shared/directives/money-mask.directive';
+import { LetterAdjustmentComponent, adjustmentDue, nextAdjustmentDate } from './letter-adjustment.component';
 import {
   Consortium, summarize, simulateBid, compareFixedIncome, simulateGrowth, letterSale, remainingInstallments,
   looksReducedInstallment,
@@ -36,7 +37,7 @@ function emptyForm() {
 @Component({
   selector: 'app-consortium',
   standalone: true,
-  imports: [CommonModule, FormsModule, DismissOnBackdropDirective, BlankZeroDirective, MoneyMaskDirective],
+  imports: [CommonModule, FormsModule, DismissOnBackdropDirective, BlankZeroDirective, MoneyMaskDirective, LetterAdjustmentComponent],
   template: `
 <div class="cs">
   <!-- ── Sub-abas ── -->
@@ -137,8 +138,16 @@ function emptyForm() {
                     @if (reduced(c)) { <small class="warn-chip" title="A soma das parcelas é menor que a carta">parcela reduzida?</small> }</td>
                   <td>{{ c.paid_count }}/{{ c.installment_count }}</td>
                   <td>{{ c.admin_fee_pct || c.reserve_fund_pct ? ((c.admin_fee_pct + c.reserve_fund_pct) | number:'1.0-2') + '%' : '—' }}</td>
-                  <td><span class="chip" [class.chip--ok]="c.is_awarded">{{ c.is_awarded ? 'Contemplado' : 'Aguardando' }}</span></td>
+                  <td>
+                    <span class="chip" [class.chip--ok]="c.is_awarded">{{ c.is_awarded ? 'Contemplado' : 'Aguardando' }}</span>
+                    @if (adjDue(c)) {
+                      <button class="due-chip" (click)="adjustFor.set(c)" title="Registrar o reajuste anual da carta">📈 reajuste pendente</button>
+                    } @else if (nextAdj(c) !== '—') {
+                      <small class="adj-next">reajuste {{ nextAdj(c) }}</small>
+                    }
+                  </td>
                   <td class="actions">
+                    <button class="link" (click)="adjustFor.set(c)">Reajustar</button>
                     <button class="link" (click)="goBid(c)">Simular lance</button>
                     <button class="link" (click)="openForm(c)">Editar</button>
                   </td>
@@ -147,6 +156,11 @@ function emptyForm() {
             </tbody>
           </table>
         </div>
+        @if (dueCount()) {
+          <p class="hint">📈 {{ dueCount() === 1 ? '1 cota está' : dueCount() + ' cotas estão' }} com o <strong>reajuste anual da carta</strong> vencido.
+            Clique em <strong>Reajustar</strong> e informe o índice do ano (está no extrato da administradora): a carta, a parcela e o
+            "falta pagar" ficam certos.</p>
+        }
         @if (missingDetails()) {
           <p class="hint">💡 Algumas cotas estão sem taxa de administração, participantes ou lance médio. Clique em
             <strong>Editar</strong> e complete com os dados do extrato da administradora: as simulações ficam mais precisas.</p>
@@ -545,6 +559,10 @@ function emptyForm() {
   }
 </ng-template>
 
+@if (adjustFor(); as af) {
+  <app-letter-adjustment [c]="af" (closed)="adjustFor.set(null)" (saved)="adjustFor.set(null); load()" />
+}
+
 <!-- ── Modal de cadastro ── -->
 @if (formOpen()) {
   <div class="overlay" appDismissOnBackdrop (backdropDismiss)="formOpen.set(false)">
@@ -661,6 +679,8 @@ function emptyForm() {
     .tbl td.strong { font-weight: 600; color: #111; }
     .tbl td small { display: block; font-weight: 400; }
     .actions { text-align: right; }
+    td .adj-next { display: block; font-size: .66rem; color: #9ca3af; margin-top: .15rem; }
+    .due-chip { display: block; margin-top: .2rem; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; border-radius: 9999px; font-size: .7rem; font-weight: 600; padding: .1rem .5rem; cursor: pointer; }
     .warn-chip { display: inline-block !important; margin-top: .15rem; font-size: .66rem; color: #92400e; background: #fef3c7; border-radius: 9999px; padding: 0 .4rem; }
     .link { background: none; border: none; color: #2e7736; font-weight: 600; font-size: .78rem; cursor: pointer; padding: 0 .3rem; }
     .hint { font-size: .78rem; color: #6b7280; margin: .8rem 0 0; line-height: 1.5; }
@@ -792,6 +812,13 @@ export class ConsortiumComponent implements OnInit {
       adjustment_index: a.adjustment_index ?? '', group_code: a.group_code ?? '', quota_code: a.quota_code ?? '',
     })));
   summary = computed(() => summarize(this.list()));
+  adjustFor = signal<Consortium | null>(null);
+  dueCount = computed(() => this.list().filter(c => adjustmentDue(c as any)).length);
+  adjDue(c: Consortium) { return adjustmentDue(c as any); }
+  nextAdj(c: Consortium) {
+    const d = nextAdjustmentDate(c as any);
+    return d ? `próximo em ${MESES[d.getMonth()]}/${d.getFullYear()}` : '—';
+  }
   feesCount = computed(() => this.list().filter(c => c.admin_fee_pct || c.reserve_fund_pct).length);
   missingDetails = computed(() => this.list().some(c => !c.admin_fee_pct || !c.group_size || !c.avg_winning_bid_pct));
   awardedList = computed(() => this.list().filter(c => c.is_awarded));
